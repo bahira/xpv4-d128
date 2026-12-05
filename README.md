@@ -117,6 +117,32 @@ bias of the band-approximated mass. The only lever that actually improves it is
 `CHUNK_SZ` (see above), which makes the per-block approximation finer at a real
 cost in speed and memory.
 
+### Ellipsoid (diagonal Mahalanobis) page bound: no effect on ck
+
+`ELL=1` adds a third per-page bound from the page mean and per-dim std:
+`<q, x-mu> <= ||diag(sigma) q|| * R_M` with `R_M = max_t ||diag(1/sigma)(x_t-mu)||`,
+both factors exact, so the bound is valid. It is the diagonal version of the
+Mahalanobis ellipsoid (the full 128x128 covariance inverse would be the limit
+case; for isotropic data it is *equal* to the ball bound by construction).
+
+| DSCALE | bound | min_cos | max dlogZ | ck |
+|---:|---|---:|---:|---:|
+| 10 | box/ball | 0.999420 | 6.3e-4 | 285,678 |
+| 10 | + ellipsoid | 0.999420 | 6.3e-4 | 285,678 |
+| 15 | box/ball | 0.999301 | 7.3e-4 | 131,375 |
+| 15 | + ellipsoid | 0.999301 | 7.3e-4 | 131,375 |
+| 30 | box/ball | 0.999304 | 7.3e-4 | 131,075 |
+| 30 | + ellipsoid | 0.999304 | 7.3e-4 | 131,075 |
+| 100 | box/ball | 0.998457 | 1.7e-3 | 131,074 |
+| 100 | + ellipsoid | **0.998206** | 1.9e-3 | 131,074 |
+
+Same at N=256K (`ck=213021`, `min_cos=0.999189` with and without). So at fixed ck
+the cutoff mass does **not** shrink: where the ellipsoid binds (DSCALE=100) it
+only moves a page from exact to mean work, which lowers fidelity slightly. This
+is consistent with the tree and `DIAG_PAGE` results: the residual is the summed
+weight of the band-approximated pages, and making one page's bound sharper just
+redistributes that sum.
+
 ### Adaptive exact band: no effect
 
 I added `BAND`: a page whose bound is within `BAND * rel` of the cutoff is

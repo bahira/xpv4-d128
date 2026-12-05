@@ -280,6 +280,63 @@ static void build_xpv4_128(const float *K_fp32, const float *V_fp32,
 
 typedef struct { float score; uint32_t page; } PageCandidate;
 
+/* ---- ellipsoid (Mahalanobis) page bound, diagonal metric ----
+   For members x of a page with mean mu and per-dim std sigma:
+     <q, x-mu> = sum_d (q_d sigma_d) * ((x_d-mu_d)/sigma_d)
+               <= ||diag(sigma) q|| * ||diag(1/sigma)(x-mu)||
+   and the second factor is at most R_M = max_t ||diag(1/sigma)(x_t-mu)||.
+   Both factors are computed exactly from the tokens, so the bound is valid. */
+static float *g_pmu = NULL, *g_psig = NULL, *g_prm = NULL;
+static int g_ell_on = 0;
+
+static inline float ub_ell_128(const Query128 *qq, uint32_t p) {
+    const float *mu = g_pmu + (size_t)p * D_DIM, *sg = g_psig + (size_t)p * D_DIM;
+    float d = 0.0f, v = 0.0f;
+    for (int i = 0; i < D_DIM; i++) {
+        float qd = qq->q_f32[i];
+        d += qd * mu[i];
+        float t = qd * sg[i];
+        v += t * t;
+    }
+    return (d + sqrtf(v) * g_prm[p]) * qq->inv_sqrt_d;
+}
+
+
+static void build_ellipsoid(const float *K_fp32) {
+    g_pmu = xalloc64((size_t)N_PAGES * D_DIM * sizeof(float));
+    g_psig = xalloc64((size_t)N_PAGES * D_DIM * sizeof(float));
+    g_prm = xalloc64((size_t)N_PAGES * sizeof(float));
+    #pragma omp parallel for schedule(static)
+    for (uint32_t p = 0; p < N_PAGES; p++) {
+        float *mu = g_pmu + (size_t)p * D_DIM, *sg = g_psig + (size_t)p * D_DIM;
+        for (int d = 0; d < D_DIM; d++) mu[d] = 0.0f;
+        for (uint32_t i = 0; i < PAGE_SZ; i++) {
+            const float *k = K_fp32 + ((size_t)p * PAGE_SZ + i) * D_DIM;
+            for (int d = 0; d < D_DIM; d++) mu[d] += k[d];
+        }
+        for (int d = 0; d < D_DIM; d++) mu[d] *= (1.0f / PAGE_SZ);
+        for (int d = 0; d < D_DIM; d++) sg[d] = 0.0f;
+        for (uint32_t i = 0; i < PAGE_SZ; i++) {
+            const float *k = K_fp32 + ((size_t)p * PAGE_SZ + i) * D_DIM;
+            for (int d = 0; d < D_DIM; d++) { float df = k[d] - mu[d]; sg[d] += df * df; }
+        }
+        float floor_sig = 1e-6f;
+        for (int d = 0; d < D_DIM; d++) {
+            sg[d] = sqrtf(sg[d] * (1.0f / PAGE_SZ));
+            if (sg[d] < floor_sig) sg[d] = floor_sig;
+        }
+        float rm2 = 0.0f;
+        for (uint32_t i = 0; i < PAGE_SZ; i++) {
+            const float *k = K_fp32 + ((size_t)p * PAGE_SZ + i) * D_DIM;
+            float m2 = 0.0f;
+            for (int d = 0; d < D_DIM; d++) { float t = (k[d] - mu[d]) / sg[d]; m2 += t * t; }
+            if (m2 > rm2) rm2 = m2;
+        }
+        g_prm[p] = sqrtf(rm2) * (1.0f + 1e-6f);
+    }
+}
+
+
 /* ---- hierarchical AABB over pages (k-d tree of pages) ----
    Each node stores the same stats as a page (box + mean + radius) for the whole
    token range it covers. Built bottom-up from the page stats, which keeps it
@@ -381,6 +438,12 @@ static int tree_prune_pass(int B, const Query128 *qq, const float *m_best, float
 }
 
 
+static inline float page_ub_128(const Query128 *qq, const XPv4Page128 *pg, uint32_t p) {
+    float ub = eval_ub128(qq, pg->L_q, pg->U_q, pg->scale, pg->k_mean, pg->k_sc, pg->radius);
+    if (g_ell_on) { float e = ub_ell_128(qq, p); if (e < ub) ub = e; }
+    return ub;
+}
+
 static void xpv4_128_batch(
     int B, const float *Q_batch,
     const int8_t *K_i8, const int8_t *V_i8, const float *K_sc, const float *V_sc,
@@ -429,7 +492,7 @@ static void xpv4_128_batch(
         for (uint32_t p = 0; p < N_PAGES; p++) {
             const XPv4Page128 *pg = &pages[p];
             for (int b = 0; b < B; b++) {
-                float ub = eval_ub128(&qq[b], pg->L_q, pg->U_q, pg->scale, pg->k_mean, pg->k_sc, pg->radius);
+                float ub = page_ub_128(&qq[b], pg, p);
                 if (ub > top8_local[tid][b][7].score) {
                     int pos = 7;
                     while (pos > 0 && ub > top8_local[tid][b][pos - 1].score) {
@@ -501,7 +564,7 @@ static void xpv4_128_batch(
             uint32_t active_mask = 0, force_exact = 0;
             for (int b = 0; b < B; b++) {
                 if (g_tree_on && g_page_pruned[(size_t)b * N_PAGES + p]) continue;
-                float ub = eval_ub128(&qq[b], pg->L_q, pg->U_q, pg->scale, pg->k_mean, pg->k_sc, pg->radius);
+                float ub = page_ub_128(&qq[b], pg, p);
                 float relb = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
                 float diff = m_best[b] - ub;
                 if (diff > g_cut * relb) continue;
@@ -750,6 +813,12 @@ int main(void) {
            (double)(2ULL * N_TOK * D_DIM * 4) / (1024.0 * 1024.0));
 
     int batches[3] = {1, 8, 16};
+    if (getenv("ELL")) {
+        double te = now_ms();
+        build_ellipsoid(K_fp32);
+        g_ell_on = 1;
+        printf("Ellipsoid page bound: %.2f MiB, %.2f ms\n", (double)N_PAGES * (2.0 * D_DIM + 1) * 4 / (1024.0 * 1024.0), now_ms() - te);
+    }
     if (getenv("TREE")) {
         double tt = now_ms();
         tree_build(pages);
