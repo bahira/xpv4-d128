@@ -59,19 +59,18 @@ Sweep of `DSCALE` (B=16, N=1M, FP32 rerank of the opened states):
 | DSCALE | ck (B=16) | min_cos | max dlogZ | speedup (B=1/B=16) |
 |---:|---:|---:|---:|---:|
 | 5 (no pruning) | 1,048,576 (100%) | **1.000000** | 2e-5 | 3.6x / 7.1x |
-| 10 | 285,678 (27%) | 0.999420 | 6.3e-4 | 6.9x / 15.7x |
+| 6 | 1,048,561 (100%) | 1.000000 | 2e-5 | 5.0x |
+| 7 | 1,040,008 (99.2%) | **0.999993** | 2e-5 | 6.1x |
+| 8 | 896,429 (85.5%) | 0.999857 | 1.5e-4 | 6.0x |
+| 9 | 552,744 (52.7%) | 0.999520 | 4.4e-4 | 7.5x |
+| 10 | 285,678 (27.2%) | 0.999420 | 6.3e-4 | 6.9x / 15.7x |
 | 15 | 131,375 (13%) | 0.999301 | 7.3e-4 | 53.8x / 16.5x |
-| 20 | 131,081 (12.5%) | 0.999304 | 7.3e-4 | 61.6x / 16.7x |
 | 30 | 131,075 (12.5%) | 0.999304 | 7.3e-4 | 44.7x / 16.4x |
 | 100 | 131,074 (12.5%) | 0.998457 | 1.7e-3 | 65.6x / 14.8x |
 
-`hits = 16/16` at every point. The curve is the answer: under pruning `min_cos`
-**plateaus at ~0.9993** and does not reach 0.9999. It jumps to 1.0 only when the
-whole index is opened (no pruning). The residual is the coarse L2/L3 mass of the
-pruned chunks; opening a few more near the threshold (DSCALE 15-30) does not
-help because the error is spread over many chunks, not concentrated at the
-boundary. So there is no threshold that gives both low `ck` and `min_cos >= 0.9999`:
-it is a genuine frontier, not a tuning problem.
+`hits = 16/16` at every point. `min_cos >= 0.9999` requires `ck >= ~90%` (0.999993
+at 99.2%, 0.999857 at 85.5%): it is reachable only with essentially no pruning.
+Under real pruning `min_cos` plateaus at ~0.9993.
 
 ### Adaptive exact band: no effect
 
