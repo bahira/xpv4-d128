@@ -287,6 +287,23 @@ beyond the cutoff**, i.e. the attention weight of the pruned chunks that is
 never accumulated. That is exactly what the frontier shows: it can only shrink
 by opening more chunks.
 
+## AVX-512 VNNI dispatch
+
+`xp512_d128.c` implements the two integer dots (`ub_box_dot_128`,
+`dot_i16_i8_128`) with `_mm512_dpwssd_epi32` (signed 16x16 dot-accumulate into
+int32). That is the exact same integer sum as the AVX2 `_mm256_madd_epi16`
+path, only 32 lanes wide -- not an approximation. `use_avx512()` selects them at
+runtime when the CPU reports `avx512f` + `avx512bw` + `avx512vnni`; otherwise the
+AVX2 code runs unchanged. Because the kernels are integer-exact, switching paths
+cannot change any metric.
+
+Re-run after the integration on this machine (no AVX-512), same deterministic
+columns as the table above: hits 1/1, 8/8, 16/16; `min_cos` 0.999557 / 0.999414
+/ 0.999414; `max_dlogZ` 0.00056 / 0.00063 / 0.00063; `ck` 12,882 / 90,849 /
+285,678; footprint 299.25 MiB. The linked binary does contain the AVX-512 code
+(`objdump`: 8x `vpdpwssd %zmm`; symbols `xp512_box_dot_128`,
+`xp512_dot_i16_i8_128`) but it is not executed here.
+
 ## Honest limits
 
 - It is approximate, not exact: `cos = 0.99998`, `dlogZ` up to 2e-5. Only the
@@ -298,12 +315,16 @@ by opening more chunks.
 
 ## Build and run
 
-Linux or WSL (POSIX, AVX2 + FMA):
+Linux or WSL (POSIX, AVX2 + FMA for the harness; AVX-512 VNNI for the optional kernels):
 
 ```bash
-gcc -O3 -march=native -ffp-contract=off -fopenmp xp_d128_gqa.c -o xp_d128 -lm
+gcc -O3 -march=native -ffp-contract=off -fopenmp -c xp_d128_gqa.c -o xp_d128_gqa.o
+gcc -O3 -mavx512f -mavx512bw -mavx512vnni -c xp512_d128.c -o xp512_d128.o
+gcc -fopenmp xp_d128_gqa.o xp512_d128.o -o xp_d128 -lm
 ./xp_d128
 ```
+
+`./run.sh` or `make run` does the same.
 
 ## License
 

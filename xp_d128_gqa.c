@@ -8,6 +8,7 @@
 #include <time.h>
 #include <immintrin.h>
 #include <omp.h>
+#include "xp512_d128.h"
 
 #define D_DIM     128
 #ifndef N_TOK
@@ -99,7 +100,18 @@ static inline __m256 fast_exp256_ps(__m256 x) {
     return _mm256_mul_ps(y, _mm256_castsi256_ps(ni));
 }
 
+/* Runtime dispatch: the AVX-512 VNNI kernels return exactly the same integers
+   as the AVX2 code below, so enabling them cannot change any metric. */
+static int g_avx512 = -1;
+static inline int use_avx512(void) {
+    if (g_avx512 < 0)
+        g_avx512 = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                    __builtin_cpu_supports("avx512vnni")) ? 1 : 0;
+    return g_avx512;
+}
+
 static inline int32_t dot_i16_i8_128(const int16_t *q, const int8_t *k) {
+    if (use_avx512()) return xp512_dot_i16_i8_128(q, k);
     __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
     for (int d = 0; d < 128; d += 32) {
         __m256i k0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(k + d)));
@@ -115,6 +127,7 @@ static inline int32_t dot_i16_i8_128(const int16_t *q, const int8_t *k) {
 
 static inline int32_t ub_box_dot_128(const int16_t *q, const int8_t *neg_mask,
                                      const int8_t *L_q, const int8_t *U_q) {
+    if (use_avx512()) return xp512_box_dot_128(q, neg_mask, L_q, U_q);
     __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
     for (int d = 0; d < 128; d += 32) {
         __m256i b = _mm256_blendv_epi8(
