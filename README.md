@@ -16,6 +16,12 @@ N = 1,048,576 keys/values, D = 128, needle strength 14.5:
 Build 1339.82 ms; XPv4 footprint 299.25 MiB vs 1024.0 MiB FP32 (3.42x smaller).
 These are with the relative cutoff `DSCALE=10` (the default).
 
+Regression check after the later `CHUNK_SZ` and k-d refactors, default
+configuration: hits, `min_cos`, `max dlogZ` and `ck` are identical to the table
+(1/1, 8/8, 16/16; 0.999557/0.999414/0.999414; 0.00056/0.00063/0.00063;
+12,882/90,849/285,678). Timings vary with machine load, so only those
+deterministic columns are comparable.
+
 ## What matches and what does not
 
 - **Matches**: hits 16/16, so the argmax is always right. The attention output
