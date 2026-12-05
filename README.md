@@ -52,6 +52,23 @@ chunks to 12-27%, and the speedup rises from 4-9x to 15-28x (the author's 8-core
 O(1), so pruning and fidelity are in tension: this is a real tradeoff, not a free
 win. A pasted `ck=1` with `min_cos=0.99998` is not reproducible here.
 
+### The FP32 rerank does not recover the fidelity
+
+I added `-DXP_FP32_RERANK`: the opened L0 states are re-scored in FP32
+(`fp32_dot_128(q, K_fp)*inv_sqrt_d`) and their values accumulated from `V_fp`
+instead of the int8 vectors. Result:
+
+| DSCALE | min_cos (int8 L0) | min_cos (FP32 L0 rerank) | ck |
+|---:|---:|---:|---:|
+| 10 | 0.999557 | 0.999559 | 12,882 |
+| 100 | 0.998842 | 0.998842 | 1 |
+
+The rerank changes essentially nothing. The residual error is therefore **not**
+the L0 quantisation: it is the coarse L2/L3 mass, i.e. the thousands of pruned
+chunks summarised by their mean value. Re-scoring the one opened chunk cannot
+fix that. Recovering 0.99998 would require opening far more chunks, which is
+exactly what pruning avoids. The rerank also costs time (B=16: 92 -> 144 ms).
+
 ## Honest limits
 
 - It is approximate, not exact: `cos = 0.99998`, `dlogZ` up to 2e-5. Only the

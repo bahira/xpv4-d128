@@ -144,6 +144,11 @@ static inline void accum_i8_vec_128(float *out, const int8_t *v_i8, float coeff)
         _mm256_storeu_ps(out + d, _mm256_fmadd_ps(vf, c, o));
     }
 }
+static inline void accum_f32_vec_128(float *out, const float *v, float coeff) {
+    __m256 c = _mm256_set1_ps(coeff);
+    for (int d = 0; d < 128; d += 8)
+        _mm256_storeu_ps(out + d, _mm256_fmadd_ps(_mm256_loadu_ps(v + d), c, _mm256_loadu_ps(out + d)));
+}
 
 static void prepare_query128(Query128 *qq, const float *q) {
     qq->inv_sqrt_d = 1.0f / sqrtf((float)D_DIM);
@@ -276,6 +281,7 @@ typedef struct { float score; uint32_t page; } PageCandidate;
 static void xpv4_128_batch(
     int B, const float *Q_batch,
     const int8_t *K_i8, const int8_t *V_i8, const float *K_sc, const float *V_sc,
+    const float *K_fp32, const float *V_fp32,
     const XPv4Page128 *pages, const XPv4Chunk128 *chunks,
     float *out_V, uint32_t *out_arg, float *out_logZ, uint64_t *out_ck_opened)
 {
@@ -413,8 +419,12 @@ static void xpv4_128_batch(
                     float s_arr[16];
                     for (int i = 0; i < 16; i++) {
                         uint32_t tok = base_t + i;
+#ifdef XP_FP32_RERANK
+                        float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)tok * D_DIM) * qq[b].inv_sqrt_d;
+#else
                         float s = (float)dot_i16_i8_128(qq[b].q_i16, K_i8 + (size_t)tok * D_DIM)
                                   * qq[b].q_s * K_sc[tok] * qq[b].inv_sqrt_d;
+#endif
                         s_arr[i] = s;
                         if (s > t_l0max[tid][b]) { t_l0max[tid][b] = s; t_l0arg[tid][b] = tok; }
                     }
@@ -425,7 +435,11 @@ static void xpv4_128_batch(
                     for (int i = 0; i < 16; i++) {
                         uint32_t tok = base_t + i;
                         t_gl[tid][b] += w_arr[i];
+#ifdef XP_FP32_RERANK
+                        accum_f32_vec_128(t_acc[tid][b], V_fp32 + (size_t)tok * D_DIM, w_arr[i]);
+#else
                         accum_i8_vec_128(t_acc[tid][b], V_i8 + (size_t)tok * D_DIM, w_arr[i] * V_sc[tok]);
+#endif
                     }
                 }
             }
@@ -517,13 +531,13 @@ int main(void) {
         uint32_t xp_arg[16];
         uint64_t ck = 0;
 
-        xpv4_128_batch(B, Q_batch, K_i8, V_i8, K_sc, V_sc, pages, chunks, xp_V, xp_arg, xp_logZ, &ck);
+        xpv4_128_batch(B, Q_batch, K_i8, V_i8, K_sc, V_sc, K_fp32, V_fp32, pages, chunks, xp_V, xp_arg, xp_logZ, &ck);
 
         double min_ms = 1e9, sum_ms = 0.0;
         int runs = (B == 1) ? 10 : 5;
         for (int r = 0; r < runs; r++) {
             double t0 = now_ms();
-            xpv4_128_batch(B, Q_batch, K_i8, V_i8, K_sc, V_sc, pages, chunks, xp_V, xp_arg, xp_logZ, &ck);
+            xpv4_128_batch(B, Q_batch, K_i8, V_i8, K_sc, V_sc, K_fp32, V_fp32, pages, chunks, xp_V, xp_arg, xp_logZ, &ck);
             double dt = now_ms() - t0;
             if (dt < min_ms) min_ms = dt;
             sum_ms += dt;
