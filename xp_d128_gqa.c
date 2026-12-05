@@ -52,10 +52,16 @@ typedef struct {
     float eps_Q1;
     float q_norm2;
     float inv_sqrt_d;
+    int32_t sum_pos_i16;
 } Query128;
 
-static void *xalloc64(size_t bytes) {
-    size_t aligned = (bytes + 63ULL) & ~63ULL;
+/* CHUNK_SZ=1: compact per-token metadata. The chunk struct repeats the same
+   128-d key four times (box lo, box hi, mean) plus the value; one int8 key and
+   one scale hold it, with U_q <= L_q + 1 and the value taken from V_i8/V_sc. */
+static int8_t *g_c1_key = NULL;
+static float *g_c1_scale = NULL;
+
+static void *xalloc64(size_t bytes) {    size_t aligned = (bytes + 63ULL) & ~63ULL;
     void *p = aligned_alloc(64, aligned);
     if (!p) { fprintf(stderr, "OOM %zu\n", aligned); exit(1); }
     memset(p, 0, aligned);
@@ -173,6 +179,9 @@ static void prepare_query128(Query128 *qq, const float *q) {
         eps += fabsf(q[d] - (float)v * qq->q_s);
     }
     qq->eps_Q1 = eps * (1.0f + 1e-6f);
+    int32_t sp = 0;
+    for (int d = 0; d < D_DIM; d++) if (qq->q_i16[d] > 0) sp += qq->q_i16[d];
+    qq->sum_pos_i16 = sp;
 }
 
 static inline float eval_ub128(const Query128 *qq, const int8_t *L_q, const int8_t *U_q, float sc,
@@ -203,6 +212,12 @@ static void build_xpv4_128(const float *K_fp32, const float *V_fp32,
                            int8_t *K_i8, int8_t *V_i8, float *K_sc, float *V_sc,
                            XPv4Page128 *pages, XPv4Chunk128 *chunks)
 {
+#if CHUNK_SZ == 1
+    if (!g_c1_key) {
+        g_c1_key = xalloc64((size_t)N_TOK * D_DIM);
+        g_c1_scale = xalloc64((size_t)N_TOK * sizeof(float));
+    }
+#endif
     #pragma omp parallel for schedule(static)
     for (uint32_t t = 0; t < N_TOK; t++) {
         quantize_vec_128(K_fp32 + (size_t)t * D_DIM, K_i8 + (size_t)t * D_DIM, &K_sc[t]);
@@ -210,8 +225,7 @@ static void build_xpv4_128(const float *K_fp32, const float *V_fp32,
     }
     #pragma omp parallel for schedule(static)
     for (uint32_t g = 0; g < N_CHUNKS; g++) {
-        XPv4Chunk128 *ck = &chunks[g];
-        float kmin[D_DIM], kmax[D_DIM], kmean[D_DIM] = {0}, vmean[D_DIM] = {0};
+        XPv4Chunk128 *ck = &chunks[g];        float kmin[D_DIM], kmax[D_DIM], kmean[D_DIM] = {0}, vmean[D_DIM] = {0};
         for (int d = 0; d < D_DIM; d++) { kmin[d] = FLT_MAX; kmax[d] = -FLT_MAX; }
         float abs_max = 0.0f;
         for (uint32_t i = 0; i < CHUNK_SZ; i++) {
@@ -241,6 +255,10 @@ static void build_xpv4_128(const float *K_fp32, const float *V_fp32,
             if (r2 > max_r2) max_r2 = r2;
         }
         ck->radius = sqrtf(max_r2) * (1.0f + 1e-6f);
+#if CHUNK_SZ == 1
+        memcpy(g_c1_key + (size_t)g * D_DIM, ck->L_q, D_DIM);
+        g_c1_scale[g] = ck->scale;
+#endif
     }
     #pragma omp parallel for schedule(static)
     for (uint32_t p = 0; p < N_PAGES; p++) {
@@ -619,17 +637,25 @@ static void xpv4_128_batch(
                     int b = __builtin_ctz(m_ck);
                     m_ck &= (m_ck - 1);
 #if CHUNK_SZ == 1 && defined(XP_FP32_RERANK)
-                    /* one token per chunk: the box/ball/mean bound IS the exact
-                       score, so evaluate it once instead of four times */
+                    /* one token per chunk: the bound IS the exact score and the
+                       metadata is one int8 key + scale (U_q <= L_q + 1, the
+                       value is V_i8/V_sc), instead of four 128-d vectors */
                     uint32_t tok1 = g;
-                    float s1 = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)tok1 * D_DIM) * qq[b].inv_sqrt_d;
+                    const int8_t *kq = g_c1_key + (size_t)tok1 * D_DIM;
+                    float sc1 = g_c1_scale[tok1];
                     float relb1 = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
-                    float w1 = expf(s1 - m_best[b]);
-                    if (!(force_exact & (1u << b)) && s1 < m_best[b] - DELTA_CUT * relb1) {
+                    int32_t d1 = dot_i16_i8_128(qq[b].q_i16, kq);
+                    float ub1 = ((float)(d1 + qq[b].sum_pos_i16) * qq[b].q_s * sc1
+                                 + 127.0f * qq[b].eps_Q1 * sc1) * qq[b].inv_sqrt_d;
+                    if (!(force_exact & (1u << b)) && ub1 < m_best[b] - DELTA_CUT * relb1) {
+                        float ms = (float)d1 * qq[b].q_s * sc1 * qq[b].inv_sqrt_d;
+                        float w1 = expf(ms - m_best[b]);
                         t_gl[tid][b] += w1;
-                        accum_i8_vec_128(t_acc[tid][b], ck->v_l2, w1 * ck->v_l2_sc);
+                        accum_i8_vec_128(t_acc[tid][b], V_i8 + (size_t)tok1 * D_DIM, w1 * V_sc[tok1]);
                         continue;
                     }
+                    float s1 = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)tok1 * D_DIM) * qq[b].inv_sqrt_d;
+                    float w1 = expf(s1 - m_best[b]);
                     total_ck++;
                     if (s1 > t_l0max[tid][b]) { t_l0max[tid][b] = s1; t_l0arg[tid][b] = tok1; }
                     t_gl[tid][b] += w1;

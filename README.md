@@ -236,6 +236,26 @@ cheaper bound. (A mid-level bound that skips chunks cannot be used without
 dropping the mean-approximated mass, which the k-d tree experiment shows
 collapses the output.)
 
+### Compact per-token metadata at CHUNK_SZ=1
+
+The chunk struct repeats the same key four times (box lo, box hi, mean) plus the
+value. At `CHUNK_SZ=1` one `int8_t key[128]` + one scale is enough: `U_q <=
+L_q + 1` (so the box bound adds `sum_{q_d>0} q_d`), and the value is
+`V_i8/V_sc`. Two orderings were measured, B=16, DSCALE=15:
+
+| variant | min_cos | max dlogZ | ck | XPv4 min |
+|---|---:|---:|---:|---:|
+| four vectors, exact score first | 0.999983 | 2e-5 | 13,637 | 1,145 ms |
+| one key, exact score first | 0.999983 | 2e-5 | 14,698 | 1,031 ms |
+| one key, int8 bound first | 0.999983 | **1.4e-3** | 14,698 | **752-970 ms** |
+
+So the compact layout makes the `CHUNK_SZ=1` path ~1.2-1.5x faster on the XPv4
+side with identical `min_cos`, at the cost of a larger `dlogZ` when the mean
+branch takes its weight from the int8 mean score (as the original code did)
+instead of the exact score. The footprint is unchanged (794 MiB): the full chunk
+array is still allocated, only the *streamed* metadata shrank; reclaiming it is
+the next step. ASAN/UBSan clean.
+
 ### Decoupling the coarse L2 contribution
 
 Which half of the coarse approximation carries the error: the score or the
