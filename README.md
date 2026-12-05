@@ -73,6 +73,24 @@ help because the error is spread over many chunks, not concentrated at the
 boundary. So there is no threshold that gives both low `ck` and `min_cos >= 0.9999`:
 it is a genuine frontier, not a tuning problem.
 
+### Adaptive exact band: no effect
+
+I added `BAND`: a page whose bound is within `BAND * rel` of the cutoff is
+evaluated exactly (L0, FP32) instead of by its mean. Measured at DSCALE=10,
+B=16:
+
+| BAND | ck | min_cos | speedup |
+|---:|---:|---:|---:|
+| 0 | 285,678 | 0.999420 | 11.5x |
+| 2 | 285,678 | 0.999420 | 8.8x |
+| 5 | 285,678 | 0.999420 | 9.9x |
+| 10 | 285,678 | 0.999420 | 9.2x |
+
+Identical `ck` and `min_cos`, more time. So the residual is **not** concentrated
+near the threshold: it comes from far pages whose mean approximation is
+inaccurate. Widening the exact set locally does not move the frontier; only
+opening everything does (min_cos = 1.0 at ck = 100%).
+
 ## Honest limits
 
 - It is approximate, not exact: `cos = 0.99998`, `dlogZ` up to 2e-5. Only the

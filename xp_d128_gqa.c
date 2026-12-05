@@ -299,6 +299,7 @@ static void xpv4_128_batch(
         memset(g_acc[b], 0, sizeof(g_acc[b]));
     }
     float dscale_ref = getenv("DSCALE") ? (float)atof(getenv("DSCALE")) : 10.0f;
+    float band = getenv("BAND") ? (float)atof(getenv("BAND")) : 0.0f;
 
     int nth = omp_get_max_threads();
     PageCandidate (*top8_local)[16][8] = calloc((size_t)nth, sizeof(*top8_local));
@@ -381,17 +382,22 @@ static void xpv4_128_batch(
         #pragma omp for schedule(dynamic, 16)
         for (uint32_t p = 0; p < N_PAGES; p++) {
             const XPv4Page128 *pg = &pages[p];
-            uint32_t active_mask = 0;
+            uint32_t active_mask = 0, force_exact = 0;
             for (int b = 0; b < B; b++) {
                 float ub = eval_ub128(&qq[b], pg->L_q, pg->U_q, pg->scale, pg->k_mean, pg->k_sc, pg->radius);
                 float relb = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
                 float diff = m_best[b] - ub;
                 if (diff > 21.0f * relb) continue;
                 if (diff > (DELTA_CUT + 7.0f) * relb) {
-                    float ms = eval_mean_score128(&qq[b], pg->k_mean, pg->k_sc);
-                    float w = 256.0f * expf(ms - m_best[b]);
-                    t_gl[tid][b] += w;
-                    accum_i8_vec_128(t_acc[tid][b], pg->v_mean, w * pg->v_sc);
+                    if (diff < (DELTA_CUT + 7.0f + band) * relb) {
+                        force_exact |= (1u << b);
+                        active_mask |= (1u << b);
+                    } else {
+                        float ms = eval_mean_score128(&qq[b], pg->k_mean, pg->k_sc);
+                        float w = 256.0f * expf(ms - m_best[b]);
+                        t_gl[tid][b] += w;
+                        accum_i8_vec_128(t_acc[tid][b], pg->v_mean, w * pg->v_sc);
+                    }
                     continue;
                 }
                 active_mask |= (1u << b);
@@ -407,7 +413,7 @@ static void xpv4_128_batch(
                     m_ck &= (m_ck - 1);
                     float ub_c = eval_ub128(&qq[b], ck->L_q, ck->U_q, ck->scale, ck->k_l2, ck->k_l2_sc, ck->radius);
                     float relb2 = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
-                    if (ub_c < m_best[b] - DELTA_CUT * relb2) {
+                    if (!(force_exact & (1u << b)) && ub_c < m_best[b] - DELTA_CUT * relb2) {
                         float ms = eval_mean_score128(&qq[b], ck->k_l2, ck->k_l2_sc);
                         float w = 16.0f * expf(ms - m_best[b]);
                         t_gl[tid][b] += w;
