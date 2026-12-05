@@ -217,6 +217,25 @@ per active page at `CHUNK_SZ=1`, so the speedup falls 13.9x -> 2.8x and the
 footprint grows 299 -> 794 MiB. It is a fidelity/speed/memory tradeoff, not a
 free win, and the default stays 16.
 
+### Cutting the per-chunk bound overhead at CHUNK_SZ=1: no speed gain
+
+At `CHUNK_SZ=1` a chunk is one token, so its box/ball/mean bound *is* the exact
+score, computed four times. The fast path now evaluates it once
+(`CHUNK_SZ == 1 && XP_FP32_RERANK`):
+
+| | min_cos | dlogZ | ck (B=16) | speedup |
+|---|---:|---:|---:|---:|
+| before | 0.999983 | 2e-5 | 13,637 | 2.8x |
+| after | 0.999983 | 2e-5 | 11,136 | 2.7x |
+
+Identical fidelity, no speedup. The reason is that at `CHUNK_SZ=1` the chunk
+metadata is ~528 B per token (~528 MB; footprint 794 MiB), so the chunk loop is
+memory-bound, not compute-bound: removing three of four dot products does not
+help. A compact per-token metadata layout would be the next lever, not a
+cheaper bound. (A mid-level bound that skips chunks cannot be used without
+dropping the mean-approximated mass, which the k-d tree experiment shows
+collapses the output.)
+
 ### Decoupling the coarse L2 contribution
 
 Which half of the coarse approximation carries the error: the score or the

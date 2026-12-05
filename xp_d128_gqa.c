@@ -618,6 +618,24 @@ static void xpv4_128_batch(
                 while (m_ck) {
                     int b = __builtin_ctz(m_ck);
                     m_ck &= (m_ck - 1);
+#if CHUNK_SZ == 1 && defined(XP_FP32_RERANK)
+                    /* one token per chunk: the box/ball/mean bound IS the exact
+                       score, so evaluate it once instead of four times */
+                    uint32_t tok1 = g;
+                    float s1 = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)tok1 * D_DIM) * qq[b].inv_sqrt_d;
+                    float relb1 = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
+                    float w1 = expf(s1 - m_best[b]);
+                    if (!(force_exact & (1u << b)) && s1 < m_best[b] - DELTA_CUT * relb1) {
+                        t_gl[tid][b] += w1;
+                        accum_i8_vec_128(t_acc[tid][b], ck->v_l2, w1 * ck->v_l2_sc);
+                        continue;
+                    }
+                    total_ck++;
+                    if (s1 > t_l0max[tid][b]) { t_l0max[tid][b] = s1; t_l0arg[tid][b] = tok1; }
+                    t_gl[tid][b] += w1;
+                    accum_f32_vec_128(t_acc[tid][b], V_fp32 + (size_t)tok1 * D_DIM, w1);
+                    continue;
+#endif
                     float ub_c = eval_ub128(&qq[b], ck->L_q, ck->U_q, ck->scale, ck->k_l2, ck->k_l2_sc, ck->radius);
                     float relb2 = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
                     if (!(force_exact & (1u << b)) && ub_c < m_best[b] - DELTA_CUT * relb2) {
