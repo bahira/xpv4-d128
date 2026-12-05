@@ -52,22 +52,26 @@ chunks to 12-27%, and the speedup rises from 4-9x to 15-28x (the author's 8-core
 O(1), so pruning and fidelity are in tension: this is a real tradeoff, not a free
 win. A pasted `ck=1` with `min_cos=0.99998` is not reproducible here.
 
-### The FP32 rerank does not recover the fidelity
+### The frontier (FP32 rerank on): min_cos vs ck
 
-I added `-DXP_FP32_RERANK`: the opened L0 states are re-scored in FP32
-(`fp32_dot_128(q, K_fp)*inv_sqrt_d`) and their values accumulated from `V_fp`
-instead of the int8 vectors. Result:
+Sweep of `DSCALE` (B=16, N=1M, FP32 rerank of the opened states):
 
-| DSCALE | min_cos (int8 L0) | min_cos (FP32 L0 rerank) | ck |
-|---:|---:|---:|---:|
-| 10 | 0.999557 | 0.999559 | 12,882 |
-| 100 | 0.998842 | 0.998842 | 1 |
+| DSCALE | ck (B=16) | min_cos | max dlogZ | speedup (B=1/B=16) |
+|---:|---:|---:|---:|---:|
+| 5 (no pruning) | 1,048,576 (100%) | **1.000000** | 2e-5 | 3.6x / 7.1x |
+| 10 | 285,678 (27%) | 0.999420 | 6.3e-4 | 6.9x / 15.7x |
+| 15 | 131,375 (13%) | 0.999301 | 7.3e-4 | 53.8x / 16.5x |
+| 20 | 131,081 (12.5%) | 0.999304 | 7.3e-4 | 61.6x / 16.7x |
+| 30 | 131,075 (12.5%) | 0.999304 | 7.3e-4 | 44.7x / 16.4x |
+| 100 | 131,074 (12.5%) | 0.998457 | 1.7e-3 | 65.6x / 14.8x |
 
-The rerank changes essentially nothing. The residual error is therefore **not**
-the L0 quantisation: it is the coarse L2/L3 mass, i.e. the thousands of pruned
-chunks summarised by their mean value. Re-scoring the one opened chunk cannot
-fix that. Recovering 0.99998 would require opening far more chunks, which is
-exactly what pruning avoids. The rerank also costs time (B=16: 92 -> 144 ms).
+`hits = 16/16` at every point. The curve is the answer: under pruning `min_cos`
+**plateaus at ~0.9993** and does not reach 0.9999. It jumps to 1.0 only when the
+whole index is opened (no pruning). The residual is the coarse L2/L3 mass of the
+pruned chunks; opening a few more near the threshold (DSCALE 15-30) does not
+help because the error is spread over many chunks, not concentrated at the
+boundary. So there is no threshold that gives both low `ck` and `min_cos >= 0.9999`:
+it is a genuine frontier, not a tuning problem.
 
 ## Honest limits
 
