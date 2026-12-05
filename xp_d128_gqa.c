@@ -110,6 +110,41 @@ static inline int use_avx512(void) {
     return g_avx512;
 }
 
+/* INT4 Tier-0: 64 packed bytes per token (byte j holds components j and j+64,
+   each nibble offset by +8), plus one scale per token. The accessors return the
+   int8 key (unpacking into a stack buffer when needed) and its scale, so every
+   call site stays identical between INT8 and INT4. */
+static int g_int4 = 0;
+static uint8_t *g_K_i4 = NULL, *g_V_i4 = NULL;
+static float *g_K4_sc = NULL, *g_V4_sc = NULL;
+
+static void quantize_vec_i4_128(const float *src, uint8_t *dst, float *out_sc) {
+    float mx = 0.0f;
+    for (int d = 0; d < D_DIM; d++) if (fabsf(src[d]) > mx) mx = fabsf(src[d]);
+    float sc = (mx > 0.0f) ? (mx / 7.0f) * (1.0f + 1e-6f) : 1.0f;
+    for (int j = 0; j < D_DIM / 2; j++) {
+        long a = lrintf(src[j] / sc), b = lrintf(src[j + D_DIM / 2] / sc);
+        a = a < -7 ? -7 : (a > 7 ? 7 : a);
+        b = b < -7 ? -7 : (b > 7 ? 7 : b);
+        dst[j] = (uint8_t)(((a + 8) & 0xF) | (((b + 8) & 0xF) << 4));
+    }
+    *out_sc = sc;
+}
+static inline const int8_t *tier0_k(const int8_t *K_i8, uint32_t tok, int8_t *tmp) {
+    if (!g_int4) return K_i8 + (size_t)tok * D_DIM;
+    const uint8_t *pk = g_K_i4 + (size_t)tok * (D_DIM / 2);
+    for (int j = 0; j < D_DIM / 2; j++) { int v = pk[j]; tmp[j] = (int8_t)((v & 0xF) - 8); tmp[j + D_DIM / 2] = (int8_t)(((v >> 4) & 0xF) - 8); }
+    return tmp;
+}
+static inline const int8_t *tier0_v(const int8_t *V_i8, uint32_t tok, int8_t *tmp) {
+    if (!g_int4) return V_i8 + (size_t)tok * D_DIM;
+    const uint8_t *pv = g_V_i4 + (size_t)tok * (D_DIM / 2);
+    for (int j = 0; j < D_DIM / 2; j++) { int v = pv[j]; tmp[j] = (int8_t)((v & 0xF) - 8); tmp[j + D_DIM / 2] = (int8_t)(((v >> 4) & 0xF) - 8); }
+    return tmp;
+}
+static inline float tier0_ksc(const float *K_sc, uint32_t tok) { return g_int4 ? g_K4_sc[tok] : K_sc[tok]; }
+static inline float tier0_vsc(const float *V_sc, uint32_t tok) { return g_int4 ? g_V4_sc[tok] : V_sc[tok]; }
+
 static inline int32_t dot_i16_i8_128(const int16_t *q, const int8_t *k) {
     if (use_avx512()) return xp512_dot_i16_i8_128(q, k);
     __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
@@ -233,8 +268,13 @@ static void build_xpv4_128(const float *K_fp32, const float *V_fp32,
 #endif
     #pragma omp parallel for schedule(static)
     for (uint32_t t = 0; t < N_TOK; t++) {
-        quantize_vec_128(K_fp32 + (size_t)t * D_DIM, K_i8 + (size_t)t * D_DIM, &K_sc[t]);
-        quantize_vec_128(V_fp32 + (size_t)t * D_DIM, V_i8 + (size_t)t * D_DIM, &V_sc[t]);
+        if (g_int4) {
+            quantize_vec_i4_128(K_fp32 + (size_t)t * D_DIM, g_K_i4 + (size_t)t * (D_DIM / 2), &g_K4_sc[t]);
+            quantize_vec_i4_128(V_fp32 + (size_t)t * D_DIM, g_V_i4 + (size_t)t * (D_DIM / 2), &g_V4_sc[t]);
+        } else {
+            quantize_vec_128(K_fp32 + (size_t)t * D_DIM, K_i8 + (size_t)t * D_DIM, &K_sc[t]);
+            quantize_vec_128(V_fp32 + (size_t)t * D_DIM, V_i8 + (size_t)t * D_DIM, &V_sc[t]);
+        }
     }
     #pragma omp parallel for schedule(static)
     for (uint32_t g = 0; g < N_CHUNKS; g++) {
@@ -560,8 +600,9 @@ static void xpv4_128_batch(
                     uint32_t base = p * PAGE_SZ;
                     for (uint32_t i = 0; i < PAGE_SZ; i++) {
                         uint32_t tok = base + i;
-                        float s = (float)dot_i16_i8_128(qq[b].q_i16, K_i8 + (size_t)tok * D_DIM)
-                                  * qq[b].q_s * K_sc[tok] * qq[b].inv_sqrt_d;
+                        int8_t ktmp[D_DIM];
+                        float s = (float)dot_i16_i8_128(qq[b].q_i16, tier0_k(K_i8, tok, ktmp))
+                                  * qq[b].q_s * tier0_ksc(K_sc, tok) * qq[b].inv_sqrt_d;
                         if (s > m_best[b]) { m_best[b] = s; arg_best[b] = tok; }
                     }
                 }
@@ -669,7 +710,8 @@ static void xpv4_128_batch(
                         float ms = (float)d1 * qq[b].q_s * sc1 * qq[b].inv_sqrt_d;
                         float w1 = expf(ms - m_best[b]);
                         t_gl[tid][b] += w1;
-                        accum_i8_vec_128(t_acc[tid][b], V_i8 + (size_t)tok1 * D_DIM, w1 * V_sc[tok1]);
+                        int8_t vtmp[D_DIM];
+                        accum_i8_vec_128(t_acc[tid][b], tier0_v(V_i8, tok1, vtmp), w1 * tier0_vsc(V_sc, tok1));
                         continue;
                     }
                     float s1 = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)tok1 * D_DIM) * qq[b].inv_sqrt_d;
@@ -678,7 +720,8 @@ static void xpv4_128_batch(
                     if (s1 > t_l0max[tid][b]) { t_l0max[tid][b] = s1; t_l0arg[tid][b] = tok1; }
                     t_gl[tid][b] += w1;
 #ifdef VAL_I8
-                    accum_i8_vec_128(t_acc[tid][b], V_i8 + (size_t)tok1 * D_DIM, w1 * V_sc[tok1]);
+                    int8_t vtmp[D_DIM];
+                    accum_i8_vec_128(t_acc[tid][b], tier0_v(V_i8, tok1, vtmp), w1 * tier0_vsc(V_sc, tok1));
 #else
                     accum_f32_vec_128(t_acc[tid][b], V_fp32 + (size_t)tok1 * D_DIM, w1);
 #endif
@@ -717,8 +760,9 @@ static void xpv4_128_batch(
 #ifdef XP_FP32_RERANK
                         float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)tok * D_DIM) * qq[b].inv_sqrt_d;
 #else
-                        float s = (float)dot_i16_i8_128(qq[b].q_i16, K_i8 + (size_t)tok * D_DIM)
-                                  * qq[b].q_s * K_sc[tok] * qq[b].inv_sqrt_d;
+                        int8_t ktmp[D_DIM];
+                        float s = (float)dot_i16_i8_128(qq[b].q_i16, tier0_k(K_i8, tok, ktmp))
+                                  * qq[b].q_s * tier0_ksc(K_sc, tok) * qq[b].inv_sqrt_d;
 #endif
                         s_arr[i] = s;
                         if (s > t_l0max[tid][b]) { t_l0max[tid][b] = s; t_l0arg[tid][b] = tok; }
@@ -737,7 +781,8 @@ static void xpv4_128_batch(
 #ifdef XP_FP32_RERANK
                         accum_f32_vec_128(t_acc[tid][b], V_fp32 + (size_t)tok * D_DIM, w_arr[i]);
 #else
-                        accum_i8_vec_128(t_acc[tid][b], V_i8 + (size_t)tok * D_DIM, w_arr[i] * V_sc[tok]);
+                        int8_t vtmp[D_DIM];
+                        accum_i8_vec_128(t_acc[tid][b], tier0_v(V_i8, tok, vtmp), w_arr[i] * tier0_vsc(V_sc, tok));
 #endif
                     }
 #endif
@@ -827,10 +872,20 @@ static void apply_perm_f32(float *a, const uint32_t *perm, uint32_t n) {
 int main(void) {
     float *K_fp32 = xalloc64((size_t)N_TOK * D_DIM * sizeof(float));
     float *V_fp32 = xalloc64((size_t)N_TOK * D_DIM * sizeof(float));
-    int8_t *K_i8 = xalloc64((size_t)N_TOK * D_DIM);
-    int8_t *V_i8 = xalloc64((size_t)N_TOK * D_DIM);
-    float *K_sc = xalloc64((size_t)N_TOK * sizeof(float));
-    float *V_sc = xalloc64((size_t)N_TOK * sizeof(float));
+    g_int4 = getenv("D128_INT4") ? 1 : 0;
+    int8_t *K_i8 = NULL, *V_i8 = NULL;
+    float *K_sc = NULL, *V_sc = NULL;
+    if (g_int4) {
+        g_K_i4 = xalloc64((size_t)N_TOK * (D_DIM / 2));
+        g_V_i4 = xalloc64((size_t)N_TOK * (D_DIM / 2));
+        g_K4_sc = xalloc64((size_t)N_TOK * sizeof(float));
+        g_V4_sc = xalloc64((size_t)N_TOK * sizeof(float));
+    } else {
+        K_i8 = xalloc64((size_t)N_TOK * D_DIM);
+        V_i8 = xalloc64((size_t)N_TOK * D_DIM);
+        K_sc = xalloc64((size_t)N_TOK * sizeof(float));
+        V_sc = xalloc64((size_t)N_TOK * sizeof(float));
+    }
     XPv4Page128 *pages = xalloc64((size_t)N_PAGES * sizeof(XPv4Page128));
     XPv4Chunk128 *chunks = NULL;
 #if CHUNK_SZ != 1
@@ -885,8 +940,9 @@ int main(void) {
     printf("Build XPv4-D128 (T=%u, D=128): %.2f ms | L3 SuperPages=%.2f MiB | Total XPv4=%.2f MiB (vs %.1f MiB FP32)\n",
            N_TOK, now_ms() - tb,
            (double)(N_PAGES * sizeof(XPv4Page128)) / (1024.0 * 1024.0),
-           (double)(N_PAGES * sizeof(XPv4Page128) + META_BYTES + 2ULL * N_TOK * D_DIM + 2ULL * N_TOK * 4) / (1024.0 * 1024.0),
+           (double)(N_PAGES * sizeof(XPv4Page128) + META_BYTES + (g_int4 ? 2ULL * N_TOK * (D_DIM / 2) : 2ULL * N_TOK * D_DIM) + 2ULL * N_TOK * 4) / (1024.0 * 1024.0),
            (double)(2ULL * N_TOK * D_DIM * 4) / (1024.0 * 1024.0));
+    if (g_int4) printf("Tier-0: INT4 (64 B/token + per-token scale)\n");
 
     int batches[3] = {1, 8, 16};
     if (getenv("ELL")) {
@@ -973,5 +1029,6 @@ int main(void) {
     }
 
     free(K_fp32); free(V_fp32); free(K_i8); free(V_i8); free(K_sc); free(V_sc); free(pages); free(chunks);
+    free(g_K_i4); free(g_V_i4); free(g_K4_sc); free(g_V4_sc);
     return 0;
 }

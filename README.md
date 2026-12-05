@@ -304,6 +304,28 @@ columns as the table above: hits 1/1, 8/8, 16/16; `min_cos` 0.999557 / 0.999414
 (`objdump`: 8x `vpdpwssd %zmm`; symbols `xp512_box_dot_128`,
 `xp512_dot_i16_i8_128`) but it is not executed here.
 
+## INT4 Tier-0 (`D128_INT4=1`)
+
+Tier-0 keys/values can be stored as packed nibbles (64 B/token: byte `j` holds
+components `j` and `j+64`, each nibble offset by `+8`) plus one scale per token,
+instead of int8 (128 B/token). `quantize_vec_i4_128` packs them; `tier0_k/v`
+unpack into a stack buffer at the few exact-evaluation sites, so the rest of the
+code is unchanged. The page/chunk bounds are built from FP32 and are not
+affected.
+
+Measured here (same data, `OMP_NUM_THREADS=2`):
+
+| mode | footprint | B=1 hits / min_cos | B=8 | B=16 |
+|---|---:|---|---|---|
+| INT8 (default) | 299.25 MiB | 1/1, 0.999557 | 8/8, 0.999414 | 16/16, 0.999414 |
+| INT4 | 171.25 MiB | 1/1, 0.998584 | 8/8, 0.998384 | 16/16, 0.993489 |
+
+Tier-0 alone halves (256 -> 128 MiB); total 299.25 -> 171.25 MiB (1.75x). Every
+argmax hit is preserved; the cosine degrades as expected from 4-bit keys
+(0.9994 -> 0.9935 worst case at B=16). `ck` differs slightly between modes
+because the Top-8 probe that sets `m_best` reads Tier-0, so the pruning
+threshold moves; the bounds themselves are unchanged.
+
 ## Honest limits
 
 - It is approximate, not exact: `cos = 0.99998`, `dlogZ` up to 2e-5. Only the
