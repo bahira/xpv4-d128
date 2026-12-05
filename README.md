@@ -18,8 +18,9 @@ These are with the relative cutoff `DSCALE=10` (the default).
 
 ## What matches and what does not
 
-- **Matches**: hits 16/16, `min_cos = 0.999983`. The attention output is close,
-  and the argmax is always right.
+- **Matches**: hits 16/16, so the argmax is always right. The attention output
+  is close: `min_cos` 0.9994 under pruning, 1.0 with no pruning (the claimed
+  0.99998 sits between, only near 90% `ck`).
 - **Not reproduced**: the pruning. The pasted output reported `ck = 1 / 8 / 16`
   (almost nothing opened) and `max dlogZ = 0.0176`. Here every chunk becomes a
   candidate (`ck = 65,536 / 524,288 / 1,048,576`), so the speedup is only
@@ -89,6 +90,27 @@ Identical `ck` and `min_cos`, more time. So the residual is **not** concentrated
 near the threshold: it comes from far pages whose mean approximation is
 inaccurate. Widening the exact set locally does not move the frontier; only
 opening everything does (min_cos = 1.0 at ck = 100%).
+
+### Decoupling the coarse L2 contribution
+
+Which half of the coarse approximation carries the error: the score or the
+value? Two diagnostic modes replace one half for the pruned-to-mean chunks
+(score = exact log-sum-exp of the 16 members, `DIAG_B`; value = exact FP32 mean,
+`DIAG_A`), at DSCALE=15, B=16:
+
+| mode | min_cos | max dlogZ |
+|---|---:|---:|
+| base (coarse score + coarse value) | 0.999301 | 7.3e-4 |
+| `DIAG_A` (exact value) | 0.999313 | 7.3e-4 |
+| `DIAG_B` (exact score) | 0.999303 | **0.0** |
+| both | 0.999315 | 0.0 |
+
+The exact score removes `dlogZ` entirely, but the cosine barely moves; the exact
+value moves it by 1e-5. Neither half, nor both, gets near 0.9999. So the cosine
+error is not the mean approximation of the opened chunks: it is the **mass
+beyond the cutoff**, i.e. the attention weight of the pruned chunks that is
+never accumulated. That is exactly what the frontier shows: it can only shrink
+by opening more chunks.
 
 ## Honest limits
 

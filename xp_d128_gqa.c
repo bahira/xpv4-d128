@@ -416,8 +416,23 @@ static void xpv4_128_batch(
                     if (!(force_exact & (1u << b)) && ub_c < m_best[b] - DELTA_CUT * relb2) {
                         float ms = eval_mean_score128(&qq[b], ck->k_l2, ck->k_l2_sc);
                         float w = 16.0f * expf(ms - m_best[b]);
+                        uint32_t bbase = g * CHUNK_SZ;
+#ifdef DIAG_B
+                        /* exact score half: log-sum-exp of the 16 members */
+                        float mx = -FLT_MAX;
+                        for (int i = 0; i < 16; i++) { float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)(bbase+i)*D_DIM) * qq[b].inv_sqrt_d; if (s > mx) mx = s; }
+                        double se = 0; for (int i = 0; i < 16; i++) { float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)(bbase+i)*D_DIM) * qq[b].inv_sqrt_d; se += exp((double)(s - mx)); }
+                        w = expf((mx + (float)log(se)) - m_best[b]);
+#endif
                         t_gl[tid][b] += w;
+#ifdef DIAG_A
+                        /* exact value half: FP32 mean of the 16 member values */
+                        float mv[D_DIM] = {0};
+                        for (int i = 0; i < 16; i++) for (int d = 0; d < D_DIM; d++) mv[d] += V_fp32[(size_t)(bbase+i)*D_DIM+d] * (1.0f/16.0f);
+                        accum_f32_vec_128(t_acc[tid][b], mv, w);
+#else
                         accum_i8_vec_128(t_acc[tid][b], ck->v_l2, w * ck->v_l2_sc);
+#endif
                         continue;
                     }
                     total_ck++;
