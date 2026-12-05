@@ -9,11 +9,12 @@ N = 1,048,576 keys/values, D = 128, needle strength 14.5:
 
 | batch | XPv4 | Vanilla FP32 | speedup | hits | min cosine | max dlogZ | chunks |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 22.767 ms | 92.71 ms | 4.1x | 1/1 | 0.999984 | 0.00001 | 65,536 |
-| 8 | 136.294 ms | 792.42 ms | 5.8x | 8/8 | 0.999983 | 0.00002 | 524,288 |
-| 16 | 336.490 ms | 3,212.80 ms | 9.5x | 16/16 | 0.999983 | 0.00001 | 1,048,576 |
+| 1 | 7.065 ms | 90.82 ms | 12.9x | 1/1 | 0.999557 | 0.00056 | 12,882 |
+| 8 | 31.583 ms | 749.98 ms | 23.7x | 8/8 | 0.999414 | 0.00063 | 90,849 |
+| 16 | 92.465 ms | 1,403.80 ms | 15.2x | 16/16 | 0.999414 | 0.00063 | 285,678 |
 
 Build 1339.82 ms; XPv4 footprint 299.25 MiB vs 1024.0 MiB FP32 (3.42x smaller).
+These are with the relative cutoff `DSCALE=10` (the default).
 
 ## What matches and what does not
 
@@ -31,25 +32,25 @@ points to a version or data-scale difference between the pasted program and the
 one I ported, not to a pruning bug I can demonstrate. I am reporting it rather
 than hiding it.
 
-### Why pruning does not engage (measured)
+### Fix: a relative cutoff, and its tradeoff
 
-Instrumenting the first page of the top-8 list for B=1:
+The cutoff is now `rel * DELTA_CUT` with `rel = clamp(|m_best| / DSCALE, 0.02, 1.0)`,
+applied to the three thresholds (5, 7+, 21). At `m_best ~ 1.28` the old fixed
+cutoff 5 exceeded the whole score range; `DSCALE=10` makes it ~0.64.
 
-```
-m_best = 1.2816   thresh = m_best - DELTA_CUT = -3.7184
-page 2871: ub_box = 1.806   ub_ball = 1.413   (radius = 14.96, qnorm2 = 1.000)
-page  208: ub_box = 1.697   ub_ball = 1.370   (radius = 15.49)
-```
+Measured (N=1M, B=16 rayons):
 
-The bounds are fine and close to the true maximum, but the threshold is far
-below them. At D=128 the needle score is `14.5 / sqrt(128) = 1.28` because the
-query is normalized (`||Q|| = 1`) and the score is divided by `sqrt(D)`; the
-whole dynamic range is O(1). A fixed `DELTA_CUT = 5` therefore exceeds the entire
-range, so `m_best - 5` is below every page bound and nothing is pruned. The page
-radius is ~15 everywhere, so the ball bound is also nearly constant at ~1.3. To
-prune at D=128 the cutoff must scale with the score (or the query must not be
-unit-normalized). This explains `ck = all` here; a pasted `ck = 1` would need a
-different score scale.
+| DSCALE | rel | ck (B=16) | hits | min cosine | max dlogZ | speedup (B=16) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 0.128 | 285,678 (27%) | 16/16 | 0.999414 | 0.00063 | 15.2x |
+| 100 | 0.020 | 131,074 (12%) | 16/16 | 0.998457 | 0.00173 | 27.9x |
+
+So the pruning does engage once the cutoff is relative: `ck` drops from all
+chunks to 12-27%, and the speedup rises from 4-9x to 15-28x (the author's 8-core
+34-331x). But `min_cos` falls from 0.99998 to 0.9985-0.9994. **The claimed
+0.99998 cosine is only reached with no pruning.** At D=128 the score range is
+O(1), so pruning and fidelity are in tension: this is a real tradeoff, not a free
+win. A pasted `ck=1` with `min_cos=0.99998` is not reproducible here.
 
 ## Honest limits
 

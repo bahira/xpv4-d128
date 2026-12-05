@@ -292,6 +292,7 @@ static void xpv4_128_batch(
         arg_best[b] = 0;
         memset(g_acc[b], 0, sizeof(g_acc[b]));
     }
+    float dscale_ref = getenv("DSCALE") ? (float)atof(getenv("DSCALE")) : 10.0f;
 
     int nth = omp_get_max_threads();
     PageCandidate (*top8_local)[16][8] = calloc((size_t)nth, sizeof(*top8_local));
@@ -377,9 +378,10 @@ static void xpv4_128_batch(
             uint32_t active_mask = 0;
             for (int b = 0; b < B; b++) {
                 float ub = eval_ub128(&qq[b], pg->L_q, pg->U_q, pg->scale, pg->k_mean, pg->k_sc, pg->radius);
+                float relb = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
                 float diff = m_best[b] - ub;
-                if (diff > 21.0f) continue;
-                if (diff > DELTA_CUT + 7.0f) {
+                if (diff > 21.0f * relb) continue;
+                if (diff > (DELTA_CUT + 7.0f) * relb) {
                     float ms = eval_mean_score128(&qq[b], pg->k_mean, pg->k_sc);
                     float w = 256.0f * expf(ms - m_best[b]);
                     t_gl[tid][b] += w;
@@ -398,7 +400,8 @@ static void xpv4_128_batch(
                     int b = __builtin_ctz(m_ck);
                     m_ck &= (m_ck - 1);
                     float ub_c = eval_ub128(&qq[b], ck->L_q, ck->U_q, ck->scale, ck->k_l2, ck->k_l2_sc, ck->radius);
-                    if (ub_c < m_best[b] - DELTA_CUT) {
+                    float relb2 = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
+                    if (ub_c < m_best[b] - DELTA_CUT * relb2) {
                         float ms = eval_mean_score128(&qq[b], ck->k_l2, ck->k_l2_sc);
                         float w = 16.0f * expf(ms - m_best[b]);
                         t_gl[tid][b] += w;
