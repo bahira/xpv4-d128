@@ -356,6 +356,19 @@ static void xpv4_128_batch(
                     }
                 }
             }
+#ifdef DBG
+            if (getenv("DBG") && B == 1) {
+                for (int k = 0; k < 2; k++) {
+                    int p = global_top8[0][k].page; const XPv4Page128 *pg = &pages[p];
+                    int32_t d_box = ub_box_dot_128(qq[0].q_i16, qq[0].neg_mask, pg->L_q, pg->U_q);
+                    float ub_box = ((float)d_box * qq[0].q_s * pg->scale + 127.0f * qq[0].eps_Q1 * pg->scale) * qq[0].inv_sqrt_d;
+                    int32_t d_mu = dot_i16_i8_128(qq[0].q_i16, pg->k_mean);
+                    float ub_ball = ((float)d_mu * qq[0].q_s * pg->k_sc + 127.0f * qq[0].eps_Q1 * pg->k_sc + qq[0].q_norm2 * pg->radius) * qq[0].inv_sqrt_d;
+                    fprintf(stderr, "[dbg] m_best=%.4f thresh=%.4f page%d ub_box=%.3f ub_ball=%.3f (radius=%.2f qnorm2=%.3f)\n",
+                            m_best[0], m_best[0]-DELTA_CUT, p, ub_box, ub_ball, pg->radius, qq[0].q_norm2);
+                }
+            }
+#endif
         }
 
         #pragma omp for schedule(dynamic, 16)

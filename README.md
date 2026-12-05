@@ -31,6 +31,26 @@ points to a version or data-scale difference between the pasted program and the
 one I ported, not to a pruning bug I can demonstrate. I am reporting it rather
 than hiding it.
 
+### Why pruning does not engage (measured)
+
+Instrumenting the first page of the top-8 list for B=1:
+
+```
+m_best = 1.2816   thresh = m_best - DELTA_CUT = -3.7184
+page 2871: ub_box = 1.806   ub_ball = 1.413   (radius = 14.96, qnorm2 = 1.000)
+page  208: ub_box = 1.697   ub_ball = 1.370   (radius = 15.49)
+```
+
+The bounds are fine and close to the true maximum, but the threshold is far
+below them. At D=128 the needle score is `14.5 / sqrt(128) = 1.28` because the
+query is normalized (`||Q|| = 1`) and the score is divided by `sqrt(D)`; the
+whole dynamic range is O(1). A fixed `DELTA_CUT = 5` therefore exceeds the entire
+range, so `m_best - 5` is below every page bound and nothing is pruned. The page
+radius is ~15 everywhere, so the ball bound is also nearly constant at ~1.3. To
+prune at D=128 the cutoff must scale with the score (or the query must not be
+unit-normalized). This explains `ck = all` here; a pasted `ck = 1` would need a
+different score scale.
+
 ## Honest limits
 
 - It is approximate, not exact: `cos = 0.99998`, `dlogZ` up to 2e-5. Only the
