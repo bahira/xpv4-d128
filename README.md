@@ -91,6 +91,38 @@ near the threshold: it comes from far pages whose mean approximation is
 inaccurate. Widening the exact set locally does not move the frontier; only
 opening everything does (min_cos = 1.0 at ck = 100%).
 
+### k-d clustering: does not tighten the bound in D=128
+
+Instead of the bound, I changed the index: `CLUSTER=1` reorders the tokens with
+a k-d tree (recursive median split on the widest dimension, leaves of one page),
+so each page is a real cluster instead of a contiguous window of the key
+sequence. Build cost ~60 s (qsort).
+
+The page radius barely moves: 14.96 / 15.49 (top pages, contiguous) vs
+13.98 / 14.50 (clustered). That is the whole result: in D=128 the max-radius
+ball over 256 keys is dominated by the norm tail `||x - mu||^2 ~ sigma^2
+chi^2_128`, which clustering does not reduce; it only removes between-cluster
+variance, a small part of the radius.
+
+Measured (B=16, FP32 rerank), clustered points next to the contiguous frontier:
+
+| DSCALE | CLUSTER | ck | min_cos | max dlogZ | speedup |
+|---:|:---:|---:|---:|---:|---:|
+| 10 | off | 285,678 | 0.999420 | 6.3e-4 | 13.1x |
+| 10 | on | 1,048,539 (100%) | 1.000000 | 1e-5 | 5.8x |
+| 15 | off | 131,375 | 0.999301 | 7.3e-4 | 14.0x |
+| 20 | on | 1,000,219 | 0.999823 | 1.6e-4 | 5.7x |
+| 30 | on | 304,405 | 0.997059 | 2.4e-3 | 6.6x |
+| 40 | on | 65,725 | 0.996734 | 3.2e-3 | 27.6x |
+| 100 | off | 131,074 | 0.998457 | 1.7e-3 | 16.1x |
+| 100 | on | 6,774 | 0.996604 | 3.4e-3 | 43.8x |
+
+`hits = 16/16` everywhere. The clustered points lie **below** the contiguous
+frontier: at ck ~ 300k it gives 0.9971 where contiguous gives 0.9994 at 285k,
+and it reaches 0.9999 only by opening everything. At high DSCALE it prunes much
+harder (ck 6,774, 43.8x) but with 0.9966. So a k-d index does not buy fidelity at
+lower ck; it only reshapes which pages fall in the mean band.
+
 ### Decoupling the coarse L2 contribution
 
 Which half of the coarse approximation carries the error: the score or the

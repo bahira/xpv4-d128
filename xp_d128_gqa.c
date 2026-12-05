@@ -501,6 +501,49 @@ static float cosine128(const float *a, const float *b) {
     return (float)(dot / (sqrt(na) * sqrt(nb)));
 }
 
+/* Optional k-d clustering (CLUSTER=1): reorder tokens so each page is a tight
+   cluster (recursive median split on the widest dimension) instead of a
+   contiguous window of the key sequence. */
+static const float *gK;
+static int gDim;
+static int cmp_proj(const void *a, const void *b) {
+    uint32_t ia = *(const uint32_t *)a, ib = *(const uint32_t *)b;
+    float pa = gK[(size_t)ia * D_DIM + gDim], pb = gK[(size_t)ib * D_DIM + gDim];
+    return (pa > pb) - (pa < pb);
+}
+static void kd_build(uint32_t *idx, uint32_t n) {
+    if (n <= PAGE_SZ) return;
+    double bestv = -1.0; int bd = 0;
+    for (int d = 0; d < D_DIM; d++) {
+        double s = 0.0, s2 = 0.0;
+        for (uint32_t i = 0; i < n; i++) { double v = gK[(size_t)idx[i] * D_DIM + d]; s += v; s2 += v * v; }
+        double vv = s2 - s * s / n;
+        if (vv > bestv) { bestv = vv; bd = d; }
+    }
+    gDim = bd;
+    qsort(idx, n, sizeof(uint32_t), cmp_proj);
+    uint32_t half = (n / 2 / PAGE_SZ) * PAGE_SZ;
+    kd_build(idx, half);
+    kd_build(idx + half, n - half);
+}
+static void apply_perm_f32(float *a, const uint32_t *perm, uint32_t n) {
+    uint8_t *done = calloc(n, 1);
+    for (uint32_t i = 0; i < n; i++) {
+        if (done[i]) continue;
+        float tmp[D_DIM];
+        memcpy(tmp, a + (size_t)i * D_DIM, sizeof(tmp));
+        uint32_t j = i;
+        while (perm[j] != i) {
+            memcpy(a + (size_t)j * D_DIM, a + (size_t)perm[j] * D_DIM, sizeof(tmp));
+            done[j] = 1;
+            j = perm[j];
+        }
+        memcpy(a + (size_t)j * D_DIM, tmp, sizeof(tmp));
+        done[j] = 1;
+    }
+    free(done);
+}
+
 int main(void) {
     float *K_fp32 = xalloc64((size_t)N_TOK * D_DIM * sizeof(float));
     float *V_fp32 = xalloc64((size_t)N_TOK * D_DIM * sizeof(float));
@@ -535,6 +578,18 @@ int main(void) {
             Q_batch[b * D_DIM + d] /= sqrtf(norm2);
             K_fp32[(size_t)needle * D_DIM + d] = Q_batch[b * D_DIM + d] * 14.5f;
         }
+    }
+
+    if (getenv("CLUSTER")) {
+        uint32_t *perm = malloc((size_t)N_TOK * sizeof(uint32_t));
+        for (uint32_t i = 0; i < N_TOK; i++) perm[i] = i;
+        gK = K_fp32;
+        double tc = now_ms();
+        kd_build(perm, N_TOK);
+        apply_perm_f32(K_fp32, perm, N_TOK);
+        apply_perm_f32(V_fp32, perm, N_TOK);
+        printf("k-d clustering: %.2f ms\n", now_ms() - tc);
+        free(perm);
     }
 
     double tb = now_ms();
