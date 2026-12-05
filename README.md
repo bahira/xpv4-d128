@@ -80,6 +80,43 @@ with essentially no pruning, and under real pruning `min_cos` plateaus at
 ~0.9993. The next section shows this is a property of the block size, not of the
 index.
 
+### Page k-d tree with per-node AABB: no effect (measured)
+
+`TREE=1` builds a binary k-d tree over the pages (8191 nodes, 4.5 MiB) whose
+nodes store the union box, the exact weighted mean and a conservative radius
+`max(radius_c + ||mean_c - mean_node||)`. A pre-pass marks pages whose ancestor
+bound is below the cutoff.
+
+| experiment | result |
+|---|---|
+| tree, cutoff = page-loop cutoff (21 x rel), DSCALE=15 | **0 / 65536 pages pruned**; ck, min_cos, dlogZ identical (131375 / 0.999301 / 0.00073), +41 ms |
+| tree, cutoff 5 x rel, DSCALE=100 | 3994 / 4096 pages pruned, but **min_cos 0.998457 -> 0.015646**, dlogZ 3.75 |
+
+The first row says the per-page bound is already at least as tight as any
+ancestor bound, so the hierarchy cannot prune more. The second row is the
+informative one: pruning at 5x rel removes pages that each carry a large weight,
+and the output collapses -- which is a direct measurement that the residual is
+the **mass of the pages in the [5, 21] x rel band**, not the approximation of any
+one page.
+
+### The remaining residual is not attributable to one approximation
+
+Each diagnostic leaves min_cos unchanged at DSCALE=15 (0.999301):
+
+| change | min_cos |
+|---|---|
+| baseline | 0.999301 |
+| outer cutoff 21 -> 100 (`CUT`) | 0.999301 (cutoff not binding) |
+| exact page accumulation (`DIAG_PAGE`) | 0.999301 |
+| exact chunk value (`DIAG_A`) | 0.999313 |
+| exact chunk score (`DIAG_B`) | 0.999303 |
+| N = 64K / 256K / 1M | 0.999364 / 0.999189 / 0.999301 |
+
+It does not shrink with N, so it is not accumulation length; it is a distributed
+bias of the band-approximated mass. The only lever that actually improves it is
+`CHUNK_SZ` (see above), which makes the per-block approximation finer at a real
+cost in speed and memory.
+
 ### Adaptive exact band: no effect
 
 I added `BAND`: a page whose bound is within `BAND * rel` of the cutoff is

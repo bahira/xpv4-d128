@@ -280,6 +280,107 @@ static void build_xpv4_128(const float *K_fp32, const float *V_fp32,
 
 typedef struct { float score; uint32_t page; } PageCandidate;
 
+/* ---- hierarchical AABB over pages (k-d tree of pages) ----
+   Each node stores the same stats as a page (box + mean + radius) for the whole
+   token range it covers. Built bottom-up from the page stats, which keeps it
+   exact-but-conservative: a node box is the union of its children's boxes and a
+   node radius is max(radius_c + ||mean_c - mean_node||). */
+typedef struct {
+    XPv4Page128 *nodes;
+    int *left, *right;
+    uint32_t *lo, *hi;
+    int count;
+} PageTree;
+static PageTree g_tree;
+static int g_tree_on = 0;
+static float g_cut = 21.0f;
+static uint8_t *g_page_pruned = NULL;
+
+static int tree_build_rec(PageTree *tr, uint32_t lo, uint32_t hi, const XPv4Page128 *pages) {
+    int id = tr->count++;
+    tr->lo[id] = lo; tr->hi[id] = hi;
+    XPv4Page128 *nd = &tr->nodes[id];
+    if (hi - lo == 1) {
+        *nd = pages[lo];
+        tr->left[id] = tr->right[id] = -1;
+        return id;
+    }
+    uint32_t mid = lo + (hi - lo) / 2;
+    int l = tree_build_rec(tr, lo, mid, pages);
+    int r = tree_build_rec(tr, mid, hi, pages);
+    tr->left[id] = l; tr->right[id] = r;
+    const XPv4Page128 *A = &tr->nodes[l], *B = &tr->nodes[r];
+    float nA = (float)(tr->hi[l] - tr->lo[l]) * PAGE_SZ, nB = (float)(tr->hi[r] - tr->lo[r]) * PAGE_SZ;
+    float mn[D_DIM], mx[D_DIM], mu[D_DIM], dA = 0.0f, dB = 0.0f;
+    for (int d = 0; d < D_DIM; d++) {
+        float a_lo = (float)A->L_q[d] * A->scale, a_hi = (float)A->U_q[d] * A->scale;
+        float b_lo = (float)B->L_q[d] * B->scale, b_hi = (float)B->U_q[d] * B->scale;
+        mn[d] = fminf(a_lo, b_lo); mx[d] = fmaxf(a_hi, b_hi);
+        float ma = (float)A->k_mean[d] * A->k_sc, mb = (float)B->k_mean[d] * B->k_sc;
+        mu[d] = (nA * ma + nB * mb) / (nA + nB);
+        float da = ma - mu[d], db = mb - mu[d];
+        dA += da * da; dB += db * db;
+    }
+    dA = sqrtf(dA); dB = sqrtf(dB);
+    float amax = 0.0f;
+    for (int d = 0; d < D_DIM; d++) { amax = fmaxf(amax, fabsf(mn[d])); amax = fmaxf(amax, fabsf(mx[d])); }
+    nd->scale = (amax > 0.0f) ? (amax / 127.0f) * (1.0f + 1e-6f) : 1.0f;
+    for (int d = 0; d < D_DIM; d++) {
+        long lq = (long)floorf(mn[d] / nd->scale), uq = (long)ceilf(mx[d] / nd->scale);
+        nd->L_q[d] = (int8_t)(lq < -127 ? -127 : (lq > 127 ? 127 : lq));
+        nd->U_q[d] = (int8_t)(uq > 127 ? 127 : (uq < -127 ? -127 : uq));
+    }
+    float mmax = 0.0f;
+    for (int d = 0; d < D_DIM; d++) mmax = fmaxf(mmax, fabsf(mu[d]));
+    float s_mu = (mmax > 0.0f) ? (mmax / 127.0f) * (1.0f + 1e-6f) : 1.0f;
+    nd->k_sc = s_mu;
+    for (int d = 0; d < D_DIM; d++) {
+        long v = lrintf(mu[d] / s_mu);
+        nd->k_mean[d] = (int8_t)(v > 127 ? 127 : (v < -127 ? -127 : v));
+    }
+    nd->radius = fmaxf((float)A->radius + dA, (float)B->radius + dB) * (1.0f + 1e-6f);
+    return id;
+}
+
+static void tree_build(const XPv4Page128 *pages) {
+    g_tree.nodes = xalloc64((size_t)(2 * N_PAGES) * sizeof(XPv4Page128));
+    g_tree.left = malloc((size_t)(2 * N_PAGES) * sizeof(int));
+    g_tree.right = malloc((size_t)(2 * N_PAGES) * sizeof(int));
+    g_tree.lo = malloc((size_t)(2 * N_PAGES) * sizeof(uint32_t));
+    g_tree.hi = malloc((size_t)(2 * N_PAGES) * sizeof(uint32_t));
+    g_tree.count = 0;
+    tree_build_rec(&g_tree, 0, N_PAGES, pages);
+}
+
+/* Mark every page whose ancestor bound is already below the cutoff. The page
+   loop still applies its own bound, so this can only skip work, never change
+   which chunks are opened... unless a node bound is tighter than a descendant
+   page bound, which is measured, not assumed. */
+static int tree_prune_pass(int B, const Query128 *qq, const float *m_best, float dscale_ref, uint8_t *pruned) {
+    int P = (int)N_PAGES, cnt = 0;
+    for (int b = 0; b < B; b++) {
+        uint8_t *pr = pruned + (size_t)b * P;
+        memset(pr, 0, (size_t)P);
+        float rel = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
+        float thr = m_best[b] - g_cut * rel;
+        int stack[128], sp = 0;
+        stack[sp++] = 0;
+        while (sp) {
+            int id = stack[--sp];
+            const XPv4Page128 *nd = &g_tree.nodes[id];
+            float ub = eval_ub128(&qq[b], nd->L_q, nd->U_q, nd->scale, nd->k_mean, nd->k_sc, nd->radius);
+            if (ub < thr) {
+                for (uint32_t p = g_tree.lo[id]; p < g_tree.hi[id]; p++) pr[p] = 1;
+                continue;
+            }
+            if (g_tree.left[id] >= 0) { stack[sp++] = g_tree.left[id]; stack[sp++] = g_tree.right[id]; }
+        }
+        for (int p = 0; p < P; p++) cnt += pr[p];
+    }
+    return cnt;
+}
+
+
 static void xpv4_128_batch(
     int B, const float *Q_batch,
     const int8_t *K_i8, const int8_t *V_i8, const float *K_sc, const float *V_sc,
@@ -302,6 +403,8 @@ static void xpv4_128_batch(
     }
     float dscale_ref = getenv("DSCALE") ? (float)atof(getenv("DSCALE")) : 10.0f;
     float band = getenv("BAND") ? (float)atof(getenv("BAND")) : 0.0f;
+    g_cut = getenv("CUT") ? (float)atof(getenv("CUT")) : 21.0f;
+    g_page_pruned = calloc((size_t)B * N_PAGES, 1);
 
     int nth = omp_get_max_threads();
     PageCandidate (*top8_local)[16][8] = calloc((size_t)nth, sizeof(*top8_local));
@@ -381,15 +484,27 @@ static void xpv4_128_batch(
 #endif
         }
 
+        #pragma omp single
+        {
+            if (g_tree_on) {
+                uint8_t *pr = calloc((size_t)B * N_PAGES, 1);
+                int cnt = tree_prune_pass(B, qq, m_best, dscale_ref, pr);
+                memcpy(g_page_pruned, pr, (size_t)B * N_PAGES);
+                free(pr);
+                fprintf(stderr, "[tree] pages pruned by ancestors: %d / %d\n", cnt, B * (int)N_PAGES);
+            }
+        }
+
         #pragma omp for schedule(dynamic, 16)
         for (uint32_t p = 0; p < N_PAGES; p++) {
             const XPv4Page128 *pg = &pages[p];
             uint32_t active_mask = 0, force_exact = 0;
             for (int b = 0; b < B; b++) {
+                if (g_tree_on && g_page_pruned[(size_t)b * N_PAGES + p]) continue;
                 float ub = eval_ub128(&qq[b], pg->L_q, pg->U_q, pg->scale, pg->k_mean, pg->k_sc, pg->radius);
                 float relb = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
                 float diff = m_best[b] - ub;
-                if (diff > 21.0f * relb) continue;
+                if (diff > g_cut * relb) continue;
                 if (diff > (DELTA_CUT + 7.0f) * relb) {
                     if (diff < (DELTA_CUT + 7.0f + band) * relb) {
                         force_exact |= (1u << b);
@@ -397,8 +512,35 @@ static void xpv4_128_batch(
                     } else {
                         float ms = eval_mean_score128(&qq[b], pg->k_mean, pg->k_sc);
                         float w = 256.0f * expf(ms - m_best[b]);
+#ifdef DIAG_PAGE
+                        /* exact page accumulation: log-sum-exp over the 256 keys
+                           and their exact FP32 values, instead of the page mean */
+                        {
+                            float mx = -FLT_MAX;
+                            for (uint32_t i = 0; i < PAGE_SZ; i++) {
+                                float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)(p * PAGE_SZ + i) * D_DIM) * qq[b].inv_sqrt_d;
+                                if (s > mx) mx = s;
+                            }
+                            double se = 0;
+                            for (uint32_t i = 0; i < PAGE_SZ; i++) {
+                                float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)(p * PAGE_SZ + i) * D_DIM) * qq[b].inv_sqrt_d;
+                                se += exp((double)(s - mx));
+                            }
+                            w = expf((mx + (float)log(se)) - m_best[b]);
+                            float acc[D_DIM] = {0};
+                            for (uint32_t i = 0; i < PAGE_SZ; i++) {
+                                float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)(p * PAGE_SZ + i) * D_DIM) * qq[b].inv_sqrt_d;
+                                float wi = expf(s - mx);
+                                accum_f32_vec_128(acc, V_fp32 + (size_t)(p * PAGE_SZ + i) * D_DIM, wi);
+                            }
+                            float ise = (float)(1.0 / se);
+                            for (int d = 0; d < D_DIM; d++) acc[d] *= ise;
+                            accum_f32_vec_128(t_acc[tid][b], acc, w);
+                        }
+#else
                         t_gl[tid][b] += w;
                         accum_i8_vec_128(t_acc[tid][b], pg->v_mean, w * pg->v_sc);
+#endif
                     }
                     continue;
                 }
@@ -488,6 +630,7 @@ static void xpv4_128_batch(
         out_logZ[b] = m_best[b] + logf(sum_w);
     }
     *out_ck_opened = total_ck;
+    free(g_page_pruned); g_page_pruned = NULL;
     free(top8_local); free(t_gl); free(t_acc); free(t_l0max); free(t_l0arg);
 }
 
@@ -607,6 +750,13 @@ int main(void) {
            (double)(2ULL * N_TOK * D_DIM * 4) / (1024.0 * 1024.0));
 
     int batches[3] = {1, 8, 16};
+    if (getenv("TREE")) {
+        double tt = now_ms();
+        tree_build(pages);
+        g_tree_on = 1;
+        printf("Page k-d tree: %d nodes, %.2f MiB, %.2f ms\n", g_tree.count,
+               (double)g_tree.count * sizeof(XPv4Page128) / (1024.0 * 1024.0), now_ms() - tt);
+    }
     for (int bi = 0; bi < 3; bi++) {
         int B = batches[bi];
         float xp_V[16 * D_DIM], xp_logZ[16];
