@@ -225,7 +225,8 @@ static void build_xpv4_128(const float *K_fp32, const float *V_fp32,
     }
     #pragma omp parallel for schedule(static)
     for (uint32_t g = 0; g < N_CHUNKS; g++) {
-        XPv4Chunk128 *ck = &chunks[g];        float kmin[D_DIM], kmax[D_DIM], kmean[D_DIM] = {0}, vmean[D_DIM] = {0};
+        XPv4Chunk128 tmpck;
+        XPv4Chunk128 *ck = chunks ? &chunks[g] : &tmpck;        float kmin[D_DIM], kmax[D_DIM], kmean[D_DIM] = {0}, vmean[D_DIM] = {0};
         for (int d = 0; d < D_DIM; d++) { kmin[d] = FLT_MAX; kmax[d] = -FLT_MAX; }
         float abs_max = 0.0f;
         for (uint32_t i = 0; i < CHUNK_SZ; i++) {
@@ -369,6 +370,7 @@ typedef struct {
 static PageTree g_tree;
 static int g_tree_on = 0;
 static float g_cut = 21.0f;
+static float g_far = 5.0f;
 static uint8_t *g_page_pruned = NULL;
 
 static int tree_build_rec(PageTree *tr, uint32_t lo, uint32_t hi, const XPv4Page128 *pages) {
@@ -485,6 +487,7 @@ static void xpv4_128_batch(
     float dscale_ref = getenv("DSCALE") ? (float)atof(getenv("DSCALE")) : 10.0f;
     float band = getenv("BAND") ? (float)atof(getenv("BAND")) : 0.0f;
     g_cut = getenv("CUT") ? (float)atof(getenv("CUT")) : 21.0f;
+    g_far = getenv("FAR") ? (float)atof(getenv("FAR")) : 5.0f;
     g_page_pruned = calloc((size_t)B * N_PAGES, 1);
 
     int nth = omp_get_max_threads();
@@ -631,7 +634,9 @@ static void xpv4_128_batch(
 
             for (uint32_t c_rel = 0; c_rel < PAGE_SZ / CHUNK_SZ; c_rel++) {
                 uint32_t g = p * (PAGE_SZ / CHUNK_SZ) + c_rel;
+#if !(CHUNK_SZ == 1 && defined(XP_FP32_RERANK))
                 const XPv4Chunk128 *ck = &chunks[g];
+#endif
                 uint32_t m_ck = active_mask;
                 while (m_ck) {
                     int b = __builtin_ctz(m_ck);
@@ -647,7 +652,7 @@ static void xpv4_128_batch(
                     int32_t d1 = dot_i16_i8_128(qq[b].q_i16, kq);
                     float ub1 = ((float)(d1 + qq[b].sum_pos_i16) * qq[b].q_s * sc1
                                  + 127.0f * qq[b].eps_Q1 * sc1) * qq[b].inv_sqrt_d;
-                    if (!(force_exact & (1u << b)) && ub1 < m_best[b] - DELTA_CUT * relb1) {
+                    if (!(force_exact & (1u << b)) && ub1 < m_best[b] - g_far * relb1) {
                         float ms = (float)d1 * qq[b].q_s * sc1 * qq[b].inv_sqrt_d;
                         float w1 = expf(ms - m_best[b]);
                         t_gl[tid][b] += w1;
@@ -662,6 +667,7 @@ static void xpv4_128_batch(
                     accum_f32_vec_128(t_acc[tid][b], V_fp32 + (size_t)tok1 * D_DIM, w1);
                     continue;
 #endif
+#if !(CHUNK_SZ == 1 && defined(XP_FP32_RERANK))
                     float ub_c = eval_ub128(&qq[b], ck->L_q, ck->U_q, ck->scale, ck->k_l2, ck->k_l2_sc, ck->radius);
                     float relb2 = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
                     if (!(force_exact & (1u << b)) && ub_c < m_best[b] - DELTA_CUT * relb2) {
@@ -717,6 +723,7 @@ static void xpv4_128_batch(
                         accum_i8_vec_128(t_acc[tid][b], V_i8 + (size_t)tok * D_DIM, w_arr[i] * V_sc[tok]);
 #endif
                     }
+#endif
                 }
             }
         }
@@ -808,7 +815,10 @@ int main(void) {
     float *K_sc = xalloc64((size_t)N_TOK * sizeof(float));
     float *V_sc = xalloc64((size_t)N_TOK * sizeof(float));
     XPv4Page128 *pages = xalloc64((size_t)N_PAGES * sizeof(XPv4Page128));
-    XPv4Chunk128 *chunks = xalloc64((size_t)N_CHUNKS * sizeof(XPv4Chunk128));
+    XPv4Chunk128 *chunks = NULL;
+#if CHUNK_SZ != 1
+    chunks = xalloc64((size_t)N_CHUNKS * sizeof(XPv4Chunk128));
+#endif
 
     float prev_k[D_DIM] = {0};
     for (uint32_t t = 0; t < N_TOK; t++) {
@@ -848,12 +858,17 @@ int main(void) {
         free(perm);
     }
 
+#if CHUNK_SZ == 1
+#define META_BYTES (1ULL * N_TOK * (D_DIM + 4))
+#else
+#define META_BYTES (1ULL * N_CHUNKS * sizeof(XPv4Chunk128))
+#endif
     double tb = now_ms();
     build_xpv4_128(K_fp32, V_fp32, K_i8, V_i8, K_sc, V_sc, pages, chunks);
     printf("Build XPv4-D128 (T=%u, D=128): %.2f ms | L3 SuperPages=%.2f MiB | Total XPv4=%.2f MiB (vs %.1f MiB FP32)\n",
            N_TOK, now_ms() - tb,
            (double)(N_PAGES * sizeof(XPv4Page128)) / (1024.0 * 1024.0),
-           (double)(N_PAGES * sizeof(XPv4Page128) + N_CHUNKS * sizeof(XPv4Chunk128) + 2ULL * N_TOK * D_DIM + 2ULL * N_TOK * 4) / (1024.0 * 1024.0),
+           (double)(N_PAGES * sizeof(XPv4Page128) + META_BYTES + 2ULL * N_TOK * D_DIM + 2ULL * N_TOK * 4) / (1024.0 * 1024.0),
            (double)(2ULL * N_TOK * D_DIM * 4) / (1024.0 * 1024.0));
 
     int batches[3] = {1, 8, 16};

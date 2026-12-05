@@ -243,18 +243,22 @@ value. At `CHUNK_SZ=1` one `int8_t key[128]` + one scale is enough: `U_q <=
 L_q + 1` (so the box bound adds `sum_{q_d>0} q_d`), and the value is
 `V_i8/V_sc`. Two orderings were measured, B=16, DSCALE=15:
 
-| variant | min_cos | max dlogZ | ck | XPv4 min |
-|---|---:|---:|---:|---:|
-| four vectors, exact score first | 0.999983 | 2e-5 | 13,637 | 1,145 ms |
-| one key, exact score first | 0.999983 | 2e-5 | 14,698 | 1,031 ms |
-| one key, int8 bound first | 0.999983 | **1.4e-3** | 14,698 | **752-970 ms** |
+| variant | min_cos | max dlogZ | ck | XPv4 min | footprint |
+|---|---:|---:|---:|---:|---:|
+| four vectors, exact score first | 0.999983 | 2e-5 | 13,637 | 1,145 ms | 794 MiB |
+| one key, exact score first | 0.999983 | 2e-5 | 14,698 | 1,031 ms | 794 MiB |
+| one key, int8 bound first (`FAR=5`) | 0.999983 | **1.4e-3** | 14,698 | **751-1,100 ms** | **398 MiB** |
+| one key, int8 bound first (`FAR=21`) | **0.999999** | 3e-5 | - | 988-1,526 ms | 398 MiB |
 
-So the compact layout makes the `CHUNK_SZ=1` path ~1.2-1.5x faster on the XPv4
-side with identical `min_cos`, at the cost of a larger `dlogZ` when the mean
-branch takes its weight from the int8 mean score (as the original code did)
-instead of the exact score. The footprint is unchanged (794 MiB): the full chunk
-array is still allocated, only the *streamed* metadata shrank; reclaiming it is
-the next step. ASAN/UBSan clean.
+The chunk array is no longer allocated at `CHUNK_SZ=1` (the build writes straight
+into the compact layout), so the footprint halves, 794 -> 398 MiB. With the int8
+bound first, the `CHUNK_SZ=1` path is ~1.2-1.5x faster on the XPv4 side; the
+`dlogZ` grows to 1.4e-3 because the mean branch weights by the int8 mean score
+(as the original code did). `FAR` sets how far below the cutoff a token must be
+to take that cheap branch: `FAR=21` costs ~25-30% more time but gives
+`min_cos = 0.999999` and `dlogZ = 3e-5`, i.e. essentially exact. The default is
+`FAR=5`; use `FAR=21` when fidelity matters more than speed. Times here are
+noisy on 2 cores, so only the min over runs is quoted. ASAN/UBSan clean.
 
 ### Decoupling the coarse L2 contribution
 
