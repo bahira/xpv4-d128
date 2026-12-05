@@ -664,7 +664,11 @@ static void xpv4_128_batch(
                     total_ck++;
                     if (s1 > t_l0max[tid][b]) { t_l0max[tid][b] = s1; t_l0arg[tid][b] = tok1; }
                     t_gl[tid][b] += w1;
+#ifdef VAL_I8
+                    accum_i8_vec_128(t_acc[tid][b], V_i8 + (size_t)tok1 * D_DIM, w1 * V_sc[tok1]);
+#else
                     accum_f32_vec_128(t_acc[tid][b], V_fp32 + (size_t)tok1 * D_DIM, w1);
+#endif
                     continue;
 #endif
 #if !(CHUNK_SZ == 1 && defined(XP_FP32_RERANK))

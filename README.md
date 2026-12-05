@@ -260,6 +260,12 @@ to take that cheap branch: `FAR=21` costs ~25-30% more time but gives
 `FAR=5`; use `FAR=21` when fidelity matters more than speed. Times here are
 noisy on 2 cores, so only the min over runs is quoted. ASAN/UBSan clean.
 
+A last traffic cut was tried and does not help: accumulating the exact branch
+with `V_i8/V_sc` (132 B) instead of `V_fp32` (512 B) (`VAL_I8`) leaves both
+`min_cos` (0.999983) and the XPv4 time (941-966 ms vs 949-967 ms) unchanged. So
+neither the value precision nor the per-token bytes of the exact branch are the
+bottleneck; the cost is the per-token loop itself over the active pages.
+
 ### Decoupling the coarse L2 contribution
 
 Which half of the coarse approximation carries the error: the score or the
