@@ -14,7 +14,9 @@
 #define N_TOK     (1u << 20) /* 1,048,576 tokens */
 #endif
 #define PAGE_SZ   256
+#ifndef CHUNK_SZ
 #define CHUNK_SZ  16
+#endif
 #define N_PAGES   (N_TOK / PAGE_SZ)
 #define N_CHUNKS  (N_TOK / CHUNK_SZ)
 #define DELTA_CUT 5.0f
@@ -404,8 +406,8 @@ static void xpv4_128_batch(
             }
             if (!active_mask) continue;
 
-            for (uint32_t c_rel = 0; c_rel < 16; c_rel++) {
-                uint32_t g = p * 16 + c_rel;
+            for (uint32_t c_rel = 0; c_rel < PAGE_SZ / CHUNK_SZ; c_rel++) {
+                uint32_t g = p * (PAGE_SZ / CHUNK_SZ) + c_rel;
                 const XPv4Chunk128 *ck = &chunks[g];
                 uint32_t m_ck = active_mask;
                 while (m_ck) {
@@ -415,20 +417,20 @@ static void xpv4_128_batch(
                     float relb2 = fminf(fmaxf(fabsf(m_best[b]) / dscale_ref, 0.02f), 1.0f);
                     if (!(force_exact & (1u << b)) && ub_c < m_best[b] - DELTA_CUT * relb2) {
                         float ms = eval_mean_score128(&qq[b], ck->k_l2, ck->k_l2_sc);
-                        float w = 16.0f * expf(ms - m_best[b]);
+                        float w = CHUNK_SZ * expf(ms - m_best[b]);
                         uint32_t bbase = g * CHUNK_SZ;
 #ifdef DIAG_B
-                        /* exact score half: log-sum-exp of the 16 members */
+                        /* exact score half: log-sum-exp of the members */
                         float mx = -FLT_MAX;
-                        for (int i = 0; i < 16; i++) { float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)(bbase+i)*D_DIM) * qq[b].inv_sqrt_d; if (s > mx) mx = s; }
-                        double se = 0; for (int i = 0; i < 16; i++) { float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)(bbase+i)*D_DIM) * qq[b].inv_sqrt_d; se += exp((double)(s - mx)); }
+                        for (int i = 0; i < CHUNK_SZ; i++) { float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)(bbase+i)*D_DIM) * qq[b].inv_sqrt_d; if (s > mx) mx = s; }
+                        double se = 0; for (int i = 0; i < CHUNK_SZ; i++) { float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)(bbase+i)*D_DIM) * qq[b].inv_sqrt_d; se += exp((double)(s - mx)); }
                         w = expf((mx + (float)log(se)) - m_best[b]);
 #endif
                         t_gl[tid][b] += w;
 #ifdef DIAG_A
-                        /* exact value half: FP32 mean of the 16 member values */
+                        /* exact value half: FP32 mean of the member values */
                         float mv[D_DIM] = {0};
-                        for (int i = 0; i < 16; i++) for (int d = 0; d < D_DIM; d++) mv[d] += V_fp32[(size_t)(bbase+i)*D_DIM+d] * (1.0f/16.0f);
+                        for (int i = 0; i < CHUNK_SZ; i++) for (int d = 0; d < D_DIM; d++) mv[d] += V_fp32[(size_t)(bbase+i)*D_DIM+d] * (1.0f/CHUNK_SZ);
                         accum_f32_vec_128(t_acc[tid][b], mv, w);
 #else
                         accum_i8_vec_128(t_acc[tid][b], ck->v_l2, w * ck->v_l2_sc);
@@ -438,7 +440,7 @@ static void xpv4_128_batch(
                     total_ck++;
                     uint32_t base_t = g * CHUNK_SZ;
                     float s_arr[16];
-                    for (int i = 0; i < 16; i++) {
+                    for (int i = 0; i < CHUNK_SZ; i++) {
                         uint32_t tok = base_t + i;
 #ifdef XP_FP32_RERANK
                         float s = fp32_dot_128(qq[b].q_f32, K_fp32 + (size_t)tok * D_DIM) * qq[b].inv_sqrt_d;
@@ -449,11 +451,15 @@ static void xpv4_128_batch(
                         s_arr[i] = s;
                         if (s > t_l0max[tid][b]) { t_l0max[tid][b] = s; t_l0arg[tid][b] = tok; }
                     }
-                    __m256 mb = _mm256_set1_ps(m_best[b]);
                     float w_arr[16];
+#if CHUNK_SZ == 16
+                    __m256 mb = _mm256_set1_ps(m_best[b]);
                     _mm256_storeu_ps(w_arr,     fast_exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(s_arr), mb)));
                     _mm256_storeu_ps(w_arr + 8, fast_exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(s_arr + 8), mb)));
-                    for (int i = 0; i < 16; i++) {
+#else
+                    for (int i = 0; i < CHUNK_SZ; i++) w_arr[i] = expf(s_arr[i] - m_best[b]);
+#endif
+                    for (int i = 0; i < CHUNK_SZ; i++) {
                         uint32_t tok = base_t + i;
                         t_gl[tid][b] += w_arr[i];
 #ifdef XP_FP32_RERANK

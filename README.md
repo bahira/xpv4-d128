@@ -19,19 +19,18 @@ These are with the relative cutoff `DSCALE=10` (the default).
 ## What matches and what does not
 
 - **Matches**: hits 16/16, so the argmax is always right. The attention output
-  is close: `min_cos` 0.9994 under pruning, 1.0 with no pruning (the claimed
-  0.99998 sits between, only near 90% `ck`).
-- **Not reproduced**: the pruning. The pasted output reported `ck = 1 / 8 / 16`
-  (almost nothing opened) and `max dlogZ = 0.0176`. Here every chunk becomes a
-  candidate (`ck = 65,536 / 524,288 / 1,048,576`), so the speedup is only
-  4-9x instead of 34-331x, and `dlogZ` is 2e-5, i.e. *more* accurate.
-  With all chunks opened the search degenerates toward brute force, which
-  explains the better log-partition.
+  is close: `min_cos` 0.9994 under pruning at the default block size, 1.0 with
+  no pruning, and 0.999983 at per-token blocks with 0.1% opened (see the
+  granularity section).
+- **Pruning**: at 16-token blocks the pasted `ck = 1 / 8 / 16` is not
+  reproduced; at `CHUNK_SZ=1` it is (`ck=1` at B=1, `min_cos=0.999984`,
+  `dlogZ=1e-5`). The pasted `ck` and cosine therefore match a per-token bound,
+  not a 16-token one.
 
-I could not reproduce `ck = 1`. The data generator is deterministic, so this
-points to a version or data-scale difference between the pasted program and the
-one I ported, not to a pruning bug I can demonstrate. I am reporting it rather
-than hiding it.
+I could not reproduce `ck = 1` with 16-token blocks. The data generator is
+deterministic, so this points to a granularity or version difference between the
+pasted program and the one I ported, not to a pruning bug I can demonstrate. I
+am reporting it rather than hiding it.
 
 ### Fix: a relative cutoff, and its tradeoff
 
@@ -69,9 +68,11 @@ Sweep of `DSCALE` (B=16, N=1M, FP32 rerank of the opened states):
 | 30 | 131,075 (12.5%) | 0.999304 | 7.3e-4 | 44.7x / 16.4x |
 | 100 | 131,074 (12.5%) | 0.998457 | 1.7e-3 | 65.6x / 14.8x |
 
-`hits = 16/16` at every point. `min_cos >= 0.9999` requires `ck >= ~90%` (0.999993
-at 99.2%, 0.999857 at 85.5%): it is reachable only with essentially no pruning.
-Under real pruning `min_cos` plateaus at ~0.9993.
+`hits = 16/16` at every point. At this 16-token block size `min_cos >= 0.9999`
+requires `ck >= ~90%` (0.999993 at 99.2%, 0.999857 at 85.5%): it is reachable only
+with essentially no pruning, and under real pruning `min_cos` plateaus at
+~0.9993. The next section shows this is a property of the block size, not of the
+index.
 
 ### Adaptive exact band: no effect
 
@@ -122,6 +123,30 @@ frontier: at ck ~ 300k it gives 0.9971 where contiguous gives 0.9994 at 285k,
 and it reaches 0.9999 only by opening everything. At high DSCALE it prunes much
 harder (ck 6,774, 43.8x) but with 0.9966. So a k-d index does not buy fidelity at
 lower ck; it only reshapes which pages fall in the mean band.
+
+### Bound granularity is the real lever: `CHUNK_SZ`
+
+`CHUNK_SZ` is now a compile knob (default 16, `-DCHUNK_SZ=...`). The chunk is the
+unit of the bound and of the mean approximation, so its size sets how well the
+pruned mass is estimated. DSCALE=15, B=16, FP32 rerank:
+
+| CHUNK_SZ | opened | min_cos | max dlogZ | speedup | footprint |
+|---:|---:|---:|---:|---:|---:|
+| 16 (default) | 12.5% | 0.999301 | 7.3e-4 | 13.9x | 299 MiB |
+| 8 | 11.8% | 0.999584 | 3.9e-4 | 9.5x | 332 MiB |
+| 4 | 5.4% | 0.999786 | 2.0e-4 | 7.4x | 398 MiB |
+| 2 | 0.9% | **0.999907** | 8e-5 | 4.6x | 530 MiB |
+| 1 | 0.1% | **0.999983** | 2e-5 | 2.8x | 794 MiB |
+
+`hits = 16/16` everywhere. So `min_cos >= 0.9999` *is* reachable with real
+pruning: at `CHUNK_SZ=2` with 0.9% opened, and at `CHUNK_SZ=1` the claimed
+`0.999983` is reproduced with 0.1% opened. The plateau at 0.9993 was the mean of
+16 tokens being a poor estimate of the pruned mass, not the index.
+
+The cost is real: the query path evaluates one bound per chunk, i.e. 256 bounds
+per active page at `CHUNK_SZ=1`, so the speedup falls 13.9x -> 2.8x and the
+footprint grows 299 -> 794 MiB. It is a fidelity/speed/memory tradeoff, not a
+free win, and the default stays 16.
 
 ### Decoupling the coarse L2 contribution
 
